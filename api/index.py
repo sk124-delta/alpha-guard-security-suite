@@ -4,10 +4,18 @@
   POST /api/v1/inspect-domain                   public: free-trial store check (read-only, SSRF-protected)
   POST /api/v1/auth/check-availability          public: input check before sign-up
   POST /api/v1/auth/register                    public: welcome email, saves the store for a verified session
+  GET  /api/v1/me/stores                        authenticated: the caller's stores
+  POST /api/v1/me/stores                        authenticated: adds a store for the caller
+  GET  /api/v1/me/results                       authenticated: reviewed results for the caller
+  POST /api/v1/me/results/share                 authenticated: creates a time-limited results link
+  GET  /api/v1/shared/{token}                   public: reads results through a time-limited share link
   POST /api/v1/webhooks/gumroad/{secret}        Gumroad purchase pings (verified with Gumroad)
   POST /api/send-reset                          public: password reset email (same reply for any address)
   GET  /api/v1/cron/scan                        Vercel Cron only: scans stores, queues matches, never sends
+  GET  /api/v1/cron/reports                     Vercel Cron only: emails weekly PDF reports
   GET  /api/v1/admin/notices                    admin only: notice review queue
+  GET  /api/v1/admin/notices/{id}/review        admin only: review page data; GET never changes a notice
+  GET  /api/v1/admin/notices/{id}/evidence.pdf  admin only: one-page notice evidence PDF
   POST /api/v1/admin/notices/{id}/contact       admin only: sets the abuse contact for a notice that lacks one
   POST /api/v1/scan/execute-takedown            admin only: saves a manual draft to the queue, never sends
   POST /api/v1/admin/notices/{id}/send          admin only: sends an APPROVED notice, once, with an audit trail
@@ -16,6 +24,8 @@
 Nothing is sent without an admin's approval. Every decision and send is written to the audit log.
 """
 
+import base64
+import hashlib
 import hmac
 import html
 import ipaddress
@@ -23,16 +33,26 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
 import requests
 import resend
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, EmailStr, Field
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import landscape, letter
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.pdfgen import canvas as pdf_canvas
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 # Vercel runs this file from api/, so make the project root importable.
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -84,6 +104,7 @@ ENTERPRISE_TIER = "Enterprise Tier"
 MATCH_THRESHOLD = 90.0
 MAX_STORES_PER_RUN = 5
 MAX_IMAGES_PER_STORE = 3
+MAX_IMAGES_PER_TRIAL_STORE = 3
 MAX_IMAGES_PER_RUN = 15
 SCAN_BUDGET_SECONDS = 40
 
@@ -112,6 +133,17 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     name: str = Field(default="User", max_length=120)
     store_url: str = Field(default="", max_length=2048)
+    consent_ownership: bool = False
+    consent_review: bool = False
+    consent_terms: bool = False
+
+
+class StoreRequest(BaseModel):
+    store_url: str = Field(min_length=1, max_length=2048)
+
+
+class ShareRequest(BaseModel):
+    store_id: int = Field(ge=1)
 
 
 class ResetRequest(BaseModel):
@@ -128,6 +160,7 @@ class TakedownRequest(BaseModel):
     target_infringing_url: str = Field(min_length=8, max_length=2048)
     infringing_image_url: str = Field(min_length=8, max_length=2048)
     original_image_url: str = Field(min_length=8, max_length=2048)
+    platform: Literal["standard", "other"] = "standard"
 
 
 # ---------- store inspection (free trial)
@@ -300,48 +333,95 @@ def _require_admin(request: Request) -> dict:
     return user
 
 
-def _send_mail(to: str, subject: str, html_body: str) -> None:
+def _send_mail(
+    to: str,
+    subject: str,
+    html_body: str,
+    attachments: list[dict[str, str]] | None = None,
+) -> None:
     if not RESEND_API_KEY or not MAIL_SENDER:
         raise RuntimeError("Email is not configured.")
     resend.api_key = RESEND_API_KEY
-    resend.Emails.send({
+    message: dict[str, object] = {
         "from": f"AlphaGuard Security <{MAIL_SENDER}>",
         "to": [to],
         "subject": subject,
         "html": html_body,
-    })
+    }
+    if attachments:
+        message["attachments"] = attachments
+    resend.Emails.send(message)
 
 
 # ---------- sign-up welcome and store registration
 
 @app.post("/api/v1/auth/register")
 def register(body: RegisterRequest, request: Request):
+    if not body.consent_ownership or not body.consent_review or not body.consent_terms:
+        raise HTTPException(status_code=422, detail="All three consent confirmations are required.")
     email = str(body.email).strip().lower()
     session_user = _supabase_user(_bearer_token(request))
-    verified = str(session_user.get("email", "")).strip().lower() if session_user else ""
+    if not session_user or not session_user.get("id"):
+        raise HTTPException(status_code=401, detail="Sign in to complete registration.")
+    verified = str(session_user.get("email", "")).strip().lower()
+    if verified != email:
+        raise HTTPException(status_code=403, detail="The signed-in account does not match this registration.")
     sent = False
-    # Only the address the caller has proven with a valid session gets a welcome email or a saved store.
-    if session_user and verified == email:
+    _sb_request(
+        "POST",
+        "/rest/v1/consents",
+        params={"on_conflict": "user_id,terms_version"},
+        json={
+            "user_id": session_user["id"],
+            "email": email,
+            "terms_version": "2026-12-01",
+            "consent_ownership": body.consent_ownership,
+            "consent_review": body.consent_review,
+            "consent_terms": body.consent_terms,
+            "accepted_at": datetime.now(timezone.utc).isoformat(),
+            "ip_hint": "",
+        },
+        prefer="resolution=ignore-duplicates,return=minimal",
+    )
+    try:
+        _send_mail(
+            email,
+            "Welcome to AlphaGuard Security Suite",
+            f"<h2>Welcome {html.escape(body.name)}!</h2>"
+            "<p>Your trial account has been created.</p>",
+        )
+        sent = True
+    except Exception:
+        logger.warning("Welcome email failed")
+    if body.store_url.strip():
         try:
-            _send_mail(
-                email,
-                "Welcome to AlphaGuard Security Suite",
-                f"<h2>Welcome {html.escape(body.name)}!</h2>"
-                "<p>Your trial account has been created.</p>",
-            )
-            sent = True
-        except Exception:
-            logger.exception("Welcome email failed")
-        if body.store_url.strip():
-            try:
+            domain = normalize_domain(body.store_url)
+            existing_stores = _sb_request(
+                "GET",
+                "/rest/v1/stores",
+                params={
+                    "user_id": f"eq.{session_user['id']}",
+                    "select": "id,store_url",
+                    "limit": "6",
+                },
+            ) or []
+            if any(store.get("store_url") == domain for store in existing_stores):
+                logger.info("Sign-up store already exists; duplicate insert skipped")
+            elif len(existing_stores) >= 5:
+                logger.warning("Store limit reached during sign-up")
+            else:
                 _sb_request(
                     "POST",
                     "/rest/v1/stores",
-                    json={"user_id": session_user["id"], "store_url": normalize_domain(body.store_url)},
+                    json={
+                        "user_id": session_user["id"],
+                        "store_url": domain,
+                        "trial_ends_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
+                    },
                     prefer="return=minimal",
                 )
-            except (ValueError, HTTPException):
-                logger.warning("Store was not saved at sign-up")
+        except (ValueError, HTTPException):
+            logger.warning("Store was not saved at sign-up")
     return {
         "status": "success",
         "success": True,
@@ -456,6 +536,244 @@ def _audit(actor: str, action: str, target_id: str) -> None:
     )
 
 
+def _require_signed_in_user(request: Request) -> dict:
+    user = _supabase_user(_bearer_token(request))
+    if user is None or not user.get("id"):
+        raise HTTPException(status_code=401, detail="Sign in again to continue.")
+    return user
+
+
+@app.get("/api/v1/me/stores")
+def my_stores(request: Request):
+    user = _supabase_user(_bearer_token(request))
+    if user is None or not user.get("id"):
+        return []
+    rows = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "user_id": f"eq.{user['id']}",
+            "select": "id,store_url,trial_ends_at,active",
+            "order": "id.asc",
+            "limit": "100",
+        },
+    )
+    return rows or []
+
+
+@app.post("/api/v1/me/stores")
+def add_my_store(body: StoreRequest, request: Request):
+    user = _require_signed_in_user(request)
+    try:
+        domain = normalize_domain(body.store_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "user_id": f"eq.{user['id']}",
+            "select": "id,store_url",
+            "limit": "6",
+        },
+    ) or []
+    if any(store.get("store_url") == domain for store in stores):
+        raise HTTPException(status_code=409, detail="That domain is already on your account.")
+    if len(stores) >= 5:
+        raise HTTPException(status_code=409, detail="An account can have up to 5 stores.")
+
+    created = _sb_request(
+        "POST",
+        "/rest/v1/stores",
+        json={
+            "user_id": user["id"],
+            "store_url": domain,
+            "trial_ends_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
+            "active": True,
+        },
+        prefer="return=representation",
+    )
+    if not created:
+        raise HTTPException(status_code=502, detail="Could not add the store.")
+    store = created[0]
+    return {
+        "id": store.get("id"),
+        "store_url": store.get("store_url"),
+        "trial_ends_at": store.get("trial_ends_at"),
+        "active": store.get("active"),
+    }
+
+
+@app.get("/api/v1/me/results")
+def my_results(request: Request):
+    user = _require_signed_in_user(request)
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={"user_id": f"eq.{user['id']}", "select": "id", "limit": "1000"},
+    ) or []
+    store_ids = [str(store["id"]) for store in stores if store.get("id") is not None]
+    if not store_ids:
+        return []
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "store_id": f"in.({','.join(store_ids)})",
+            "status": "in.(approved,sending,sent,send_failed)",
+            "select": "id,store_id,target_url,original_url,score,status,sent_at",
+            "order": "created_at.desc",
+            "limit": "1000",
+        },
+    ) or []
+    if not notices:
+        return []
+
+    notice_ids = [str(notice["id"]) for notice in notices if notice.get("id") is not None]
+    audit_by_notice = {}
+    if notice_ids:
+        allowed_actions = [
+            "draft_created",
+            "notice:approved",
+            "send_authorized",
+            "sent",
+            "send_failed",
+            "send_unknown",
+        ]
+        for offset in range(0, len(notice_ids), 100):
+            batch_ids = notice_ids[offset:offset + 100]
+            audit_rows = _sb_request(
+                "GET",
+                "/rest/v1/admin_audit_log",
+                params={
+                    "target_id": f"in.({','.join(batch_ids)})",
+                    "action": f"in.({','.join(allowed_actions)})",
+                    "select": "target_id,action,created_at",
+                    "order": "created_at.asc",
+                    "limit": "1000",
+                },
+            ) or []
+            for entry in audit_rows:
+                target_id = str(entry.get("target_id", ""))
+                action = entry.get("action")
+                if action not in allowed_actions or target_id not in batch_ids:
+                    continue
+                audit_by_notice.setdefault(target_id, []).append({
+                    "action": action,
+                    "created_at": entry.get("created_at"),
+                })
+
+    return [
+        {
+            "target_url": notice.get("target_url"),
+            "original_url": notice.get("original_url"),
+            "score": notice.get("score"),
+            "status": notice.get("status"),
+            "sent_at": notice.get("sent_at"),
+            "history": audit_by_notice.get(str(notice.get("id")), []),
+        }
+        for notice in notices
+        if notice.get("status") in {"approved", "sending", "sent", "send_failed"}
+    ]
+
+
+@app.post("/api/v1/me/results/share")
+def create_result_share(body: ShareRequest, request: Request):
+    user = _require_signed_in_user(request)
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "id": f"eq.{body.store_id}",
+            "user_id": f"eq.{user['id']}",
+            "select": "id",
+            "limit": "1",
+        },
+    ) or []
+    if not stores:
+        raise HTTPException(status_code=404, detail="Store not found.")
+
+    token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=14)
+    _sb_request(
+        "POST",
+        "/rest/v1/result_shares",
+        json={
+            "token_hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            "user_id": user["id"],
+            "store_id": body.store_id,
+            "expires_at": expires_at.isoformat(),
+            "revoked": False,
+        },
+        prefer="return=minimal",
+    )
+    return JSONResponse(
+        content={"token": token, "expires_at": expires_at.isoformat()},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/v1/shared/{token}")
+def shared_results(token: str):
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    shares = _sb_request(
+        "GET",
+        "/rest/v1/result_shares",
+        params={
+            "token_hash": f"eq.{token_hash}",
+            "revoked": "eq.false",
+            "expires_at": f"gt.{datetime.now(timezone.utc).isoformat()}",
+            "select": "store_id,expires_at,revoked",
+            "limit": "1",
+        },
+    ) or []
+    if not shares:
+        raise HTTPException(status_code=404, detail="Share link not found.")
+
+    share = shares[0]
+    expires_at = share.get("expires_at")
+    if not isinstance(expires_at, str):
+        raise HTTPException(status_code=404, detail="Share link not found.")
+    try:
+        expiry = datetime.fromisoformat(
+            expires_at[:-1] + "+00:00" if expires_at.endswith("Z") else expires_at
+        )
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Share link not found.") from None
+    if share.get("revoked") is not False or expiry <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=404, detail="Share link not found.")
+    if share.get("store_id") is None:
+        raise HTTPException(status_code=404, detail="Share link not found.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "store_id": f"eq.{share['store_id']}",
+            "status": "in.(approved,sent)",
+            "select": "target_url,original_url,score,status,sent_at",
+            "order": "created_at.desc",
+            "limit": "1000",
+        },
+    ) or []
+    safe_notices = [
+        {
+            "target_url": notice.get("target_url"),
+            "original_url": notice.get("original_url"),
+            "score": notice.get("score"),
+            "status": notice.get("status"),
+            "sent_at": notice.get("sent_at"),
+        }
+        for notice in notices
+        if notice.get("status") in {"approved", "sent"}
+    ]
+    return JSONResponse(content=safe_notices, headers={"Cache-Control": "no-store"})
+
+
 def _set_notice_status(notice_id: str, status: str, extra: dict | None = None) -> None:
     _sb_request(
         "PATCH",
@@ -499,7 +817,7 @@ def _product_image_urls(store_url: str) -> list[str]:
         src = images[0].get("src") if images and isinstance(images[0], dict) else None
         if src:
             urls.append("https:" + src if src.startswith("//") else src)
-    return urls[:MAX_IMAGES_PER_STORE]
+    return urls
 
 
 def _match_row(store: dict, original: str, target: str, similarity: float, host: str) -> dict:
@@ -529,6 +847,41 @@ def _match_row(store: dict, original: str, target: str, similarity: float, host:
             "subject": draft["subject"], "body_html": draft["html"]}
 
 
+def _owner_access(user_id, trial_ends_at) -> str:
+    if not user_id or not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        return "blocked"
+    try:
+        response = requests.get(
+            f"{SUPABASE_URL}/auth/v1/admin/users/{user_id}",
+            headers={
+                "apikey": SUPABASE_SECRET_KEY,
+                "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",
+            },
+            timeout=(3, 10),
+        )
+        if response.status_code != 200:
+            return "blocked"
+        user = response.json()
+    except Exception:
+        return "blocked"
+    if not isinstance(user, dict):
+        return "blocked"
+    app_metadata = user.get("app_metadata")
+    if isinstance(app_metadata, dict) and app_metadata.get("subscription_status") == "active":
+        return "paid"
+    if not trial_ends_at:
+        return "blocked"
+    try:
+        trial_end = datetime.fromisoformat(
+            trial_ends_at[:-1] + "+00:00" if trial_ends_at.endswith("Z") else trial_ends_at
+        )
+        if trial_end.tzinfo is None:
+            trial_end = trial_end.replace(tzinfo=timezone.utc)
+    except (AttributeError, TypeError, ValueError):
+        return "blocked"
+    return "trial" if trial_end > datetime.now(timezone.utc) else "blocked"
+
+
 def run_scan_cycle() -> dict:
     if not SERPAPI_KEY:
         return {"status": "skipped", "reason": "SERPAPI_KEY is not set"}
@@ -543,7 +896,7 @@ def run_scan_cycle() -> dict:
         "/rest/v1/stores",
         params={
             "active": "eq.true",
-            "select": "id,store_url",
+            "select": "id,store_url,user_id,trial_ends_at",
             "order": "last_scanned_at.asc.nullsfirst",
             "limit": str(MAX_STORES_PER_RUN),
         },
@@ -552,10 +905,15 @@ def run_scan_cycle() -> dict:
     for store in stores:
         if out_of_time() or summary["images"] >= MAX_IMAGES_PER_RUN:
             break
+        access = _owner_access(store.get("user_id"), store.get("trial_ends_at"))
+        if access == "blocked":
+            logger.info("Skipped store %s: no active subscription or trial", store["id"])
+            continue
+        image_cap = MAX_IMAGES_PER_TRIAL_STORE if access == "trial" else MAX_IMAGES_PER_STORE
         summary["stores"] += 1
         try:
             own_host = normalize_domain(store["store_url"])
-            originals = _product_image_urls(store["store_url"])
+            originals = _product_image_urls(store["store_url"])[:image_cap]
         except Exception:
             summary["errors"] += 1
             continue
@@ -629,6 +987,258 @@ def cron_scan(request: Request):
     if not CRON_SECRET or not hmac.compare_digest(supplied, expected):
         raise HTTPException(status_code=401, detail="Unauthorized")
     return run_scan_cycle()
+
+
+def _weekly_report_pdf(store_url: str, notices: list[dict], period_start: datetime, period_end: datetime) -> bytes:
+    output = BytesIO()
+    page_size = landscape(letter)
+    document = SimpleDocTemplate(
+        output,
+        pagesize=page_size,
+        leftMargin=0.45 * inch,
+        rightMargin=0.45 * inch,
+        topMargin=0.5 * inch,
+        bottomMargin=0.65 * inch,
+    )
+    styles = getSampleStyleSheet()
+    cell_style = ParagraphStyle(
+        "ReportCell",
+        parent=styles["BodyText"],
+        fontSize=7,
+        leading=9,
+        wordWrap="CJK",
+    )
+    header_style = ParagraphStyle(
+        "ReportHeader",
+        parent=cell_style,
+        textColor=colors.white,
+        fontName="Helvetica-Bold",
+    )
+    story = [
+        Paragraph("AlphaGuard Weekly Report", styles["Title"]),
+        Spacer(1, 0.15 * inch),
+        Paragraph(f"Store: {html.escape(store_url)}", styles["Normal"]),
+        Paragraph(
+            f"Report period: {period_start.strftime('%Y-%m-%d %H:%M UTC')} to "
+            f"{period_end.strftime('%Y-%m-%d %H:%M UTC')}",
+            styles["Normal"],
+        ),
+        Spacer(1, 0.2 * inch),
+    ]
+    rows = [[
+        Paragraph("Target URL", header_style),
+        Paragraph("Original URL", header_style),
+        Paragraph("Status", header_style),
+        Paragraph("Sent date", header_style),
+    ]]
+    for notice in notices:
+        rows.append([
+            Paragraph(html.escape(str(notice.get("target_url") or "")), cell_style),
+            Paragraph(html.escape(str(notice.get("original_url") or "")), cell_style),
+            Paragraph(html.escape(str(notice.get("status") or "")), cell_style),
+            Paragraph(html.escape(str(notice.get("sent_at") or "—")), cell_style),
+        ])
+    table = Table(rows, colWidths=[3.35 * inch, 3.35 * inch, 1.15 * inch, 1.55 * inch], repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#19334d")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#cbd5e1")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(table)
+
+    def draw_footer(canvas, doc):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 8)
+        canvas.drawCentredString(
+            doc.pagesize[0] / 2,
+            0.3 * inch,
+            "Confidential. Prepared for review. Not a legal determination.",
+        )
+        canvas.restoreState()
+
+    document.build(story, onFirstPage=draw_footer, onLaterPages=draw_footer)
+    return output.getvalue()
+
+
+@app.get("/api/v1/cron/reports")
+def cron_reports(request: Request):
+    supplied = request.headers.get("authorization", "").encode()
+    expected = f"Bearer {CRON_SECRET}".encode()
+    if not CRON_SECRET or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    period_end = datetime.now(timezone.utc)
+    period_start = period_end - timedelta(days=7)
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "active": "eq.true",
+            "select": "id,store_url,user_id",
+            "order": "id.asc",
+            "limit": "50",
+        },
+    ) or []
+    reports_sent = 0
+    errors = 0
+    for store in stores:
+        store_id = str(store.get("id", ""))
+        try:
+            notices = _sb_request(
+                "GET",
+                "/rest/v1/notice_reviews",
+                params={
+                    "store_id": f"eq.{store_id}",
+                    "select": "target_url,original_url,status,sent_at,decided_at",
+                    "or": (
+                        f"(and(status.eq.approved,decided_at.gte.{period_start.isoformat()},"
+                        f"decided_at.lte.{period_end.isoformat()}),"
+                        f"and(status.eq.sent,sent_at.gte.{period_start.isoformat()},"
+                        f"sent_at.lte.{period_end.isoformat()}))"
+                    ),
+                    "order": "created_at.asc",
+                    "limit": "1000",
+                },
+            ) or []
+            if not notices:
+                continue
+            user_id = store.get("user_id")
+            if not user_id or not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+                raise RuntimeError("Store owner is unavailable.")
+            owner_response = requests.get(
+                f"{SUPABASE_URL}/auth/v1/admin/users/{user_id}",
+                headers={
+                    "apikey": SUPABASE_SECRET_KEY,
+                    "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",
+                },
+                timeout=(3, 10),
+            )
+            if owner_response.status_code != 200:
+                raise RuntimeError("Store owner is unavailable.")
+            owner = owner_response.json()
+            owner_email = owner.get("email") if isinstance(owner, dict) else None
+            if not isinstance(owner_email, str) or not owner_email.strip():
+                raise RuntimeError("Store owner is unavailable.")
+
+            pdf = _weekly_report_pdf(str(store.get("store_url") or ""), notices, period_start, period_end)
+            _send_mail(
+                owner_email,
+                "Your AlphaGuard weekly report",
+                f"<p>Your weekly report for {html.escape(str(store.get('store_url') or ''))} is attached.</p>",
+                attachments=[{
+                    "filename": "alphaguard-weekly-report.pdf",
+                    "content": base64.b64encode(pdf).decode("ascii"),
+                }],
+            )
+            reports_sent += 1
+            try:
+                _audit("cron", "weekly_report_sent", store_id)
+            except Exception:
+                errors += 1
+                logger.error("Could not audit weekly report for store %s", store_id)
+        except Exception:
+            errors += 1
+            logger.error("Weekly report failed for store %s", store_id)
+    return {"status": "ok", "reports_sent": reports_sent, "errors": errors}
+
+
+@app.get("/api/v1/admin/notices/{notice_id}/review")
+def notice_review_page(notice_id: str, request: Request):
+    _require_admin(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    rows = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "status": "eq.ready",
+            "select": "id,target_url,original_url,score,status,created_at,decided_at",
+            "limit": "1",
+        },
+    ) or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Notice is unavailable for review.")
+    return JSONResponse(content=rows[0], headers={"Cache-Control": "no-store"})
+
+
+def _notice_evidence_pdf(notice: dict) -> bytes:
+    output = BytesIO()
+    page_size = landscape(letter)
+    pdf = pdf_canvas.Canvas(output, pagesize=page_size)
+    page_width, page_height = page_size
+    title = ParagraphStyle("EvidenceTitle", fontName="Helvetica-Bold", fontSize=15, leading=19)
+    detail = ParagraphStyle(
+        "EvidenceDetail",
+        fontName="Helvetica",
+        fontSize=8,
+        leading=10,
+        wordWrap="CJK",
+    )
+    y = page_height - 42
+    heading = Paragraph("AlphaGuard Notice Evidence", title)
+    _, height = heading.wrap(page_width - 84, page_height)
+    heading.drawOn(pdf, 42, y - height)
+    y -= height + 18
+
+    score = "—" if notice.get("score") is None else f"{notice['score']}%"
+    fields = [
+        ("Notice ID", notice.get("id")),
+        ("Target URL", notice.get("target_url")),
+        ("Original URL", notice.get("original_url")),
+        ("Score", score),
+        ("Status", notice.get("status")),
+        ("Created", notice.get("created_at")),
+        ("Decided", notice.get("decided_at")),
+    ]
+    for label, value in fields:
+        text = f"<b>{html.escape(label)}:</b> {html.escape(str(value or '—'))}"
+        paragraph = Paragraph(text, detail)
+        _, height = paragraph.wrap(page_width - 84, page_height)
+        paragraph.drawOn(pdf, 42, y - height)
+        y -= height + 8
+
+    pdf.setFont("Helvetica", 8)
+    pdf.drawCentredString(
+        page_width / 2,
+        22,
+        "Confidential. Prepared for review. Not a legal determination.",
+    )
+    pdf.showPage()
+    pdf.save()
+    return output.getvalue()
+
+
+@app.get("/api/v1/admin/notices/{notice_id}/evidence.pdf")
+def notice_evidence_pdf(notice_id: str, request: Request):
+    _require_admin(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    rows = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,target_url,original_url,score,status,created_at,decided_at",
+            "limit": "1",
+        },
+    ) or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    return Response(
+        content=_notice_evidence_pdf(rows[0]),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="notice-evidence.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.post("/api/v1/admin/notices/{notice_id}/contact")

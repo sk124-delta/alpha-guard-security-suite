@@ -216,6 +216,21 @@ async function loadNotices() {
         ? `${notice.status} by ${notice.decided_by}`
         : notice.status;
     }
+    const history = el('button', { type: 'button', class: 'btn btn-ghost' }, 'History');
+    const evidence = el('a', { href: '#', class: 'btn btn-ghost' }, 'Evidence PDF');
+    evidence.addEventListener('click', (event) => {
+      event.preventDefault();
+      downloadEvidence(notice.id);
+    });
+    decision.append(' ', history);
+    if (notice.status === 'ready') {
+      const review = el('a', {
+        href: `admin.html?review=${encodeURIComponent(notice.id)}`,
+        class: 'btn btn-ghost',
+      }, 'Review');
+      decision.append(' ', review);
+    }
+    decision.append(' ', evidence);
 
     const links = el('td');
     links.append(
@@ -233,7 +248,101 @@ async function loadNotices() {
       decision
     );
     body.appendChild(row);
+
+    const panelCell = el('td', { colspan: '5', hidden: true });
+    const panelRow = el('tr');
+    panelRow.appendChild(panelCell);
+    body.appendChild(panelRow);
+
+    history.addEventListener('click', async () => {
+      if (!panelCell.hidden) {
+        panelCell.hidden = true;
+        return;
+      }
+      panelCell.hidden = false;
+      panelCell.textContent = 'Loading…';
+
+      const { data: historyEntries, error: historyError } = await supabase
+        .from('admin_audit_log')
+        .select('actor, action, created_at')
+        .eq('target_id', String(notice.id))
+        .order('created_at', { ascending: true });
+      if (historyError) {
+        panelCell.textContent = `Could not load history: ${historyError.message}`;
+        return;
+      }
+      if (!historyEntries.length) {
+        panelCell.textContent = 'No history yet.';
+        return;
+      }
+
+      const list = el('ul');
+      historyEntries.forEach((entry) => {
+        const item = el('li');
+        item.textContent = `${formatTime(entry.created_at)} · ${entry.action} · ${entry.actor}`;
+        list.appendChild(item);
+      });
+      panelCell.appendChild(list);
+    });
   });
+}
+
+async function downloadEvidence(id) {
+  const status = $('notice-status');
+  try {
+    const session = await getCurrentSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Sign in again to download evidence.');
+    const response = await fetch(`/api/v1/admin/notices/${encodeURIComponent(id)}/evidence.pdf`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.detail || `Could not download evidence (HTTP ${response.status}).`);
+    }
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = el('a', { href: objectUrl, download: 'notice-evidence.pdf' });
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    setStatus(status, 'Evidence PDF downloaded.');
+  } catch (err) {
+    setStatus(status, err.message || 'Could not download evidence.', true);
+  }
+}
+
+async function loadNoticeReview(id) {
+  const page = $('notice-review-page');
+  const status = $('notice-review-status');
+  const approve = $('notice-review-approve');
+  page.hidden = false;
+  approve.hidden = true;
+  setStatus(status, 'Loading notice for review…');
+  try {
+    const session = await getCurrentSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Sign in again to review this notice.');
+    const response = await fetch(`/api/v1/admin/notices/${encodeURIComponent(id)}/review`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    const notice = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(notice.detail || 'Could not load this notice for review.');
+    if (!notice || String(notice.id) !== String(id) || notice.status !== 'ready') {
+      throw new Error('This notice is unavailable for review.');
+    }
+    $('notice-review-target').textContent = `Target URL: ${notice.target_url || '—'}`;
+    $('notice-review-original').textContent = `Original URL: ${notice.original_url || '—'}`;
+    $('notice-review-score').textContent = `Score: ${notice.score == null ? 'manual' : `${Number(notice.score).toFixed(1)}%`}`;
+    approve.onclick = () => decideNotice(notice.id, 'approved');
+    approve.hidden = false;
+    setStatus(status, 'Review the evidence before approving.');
+  } catch (err) {
+    setStatus(status, err.message || 'Could not load this notice for review.', true);
+  }
 }
 
 async function saveContact(id, email) {
@@ -306,12 +415,45 @@ async function sendNotice(id) {
   await loadNotices();
 }
 
-// ---------- authorizations (needs a consent table; shows the empty state until one exists)
+// ---------- authorizations
 
 async function loadAuthorizations() {
   const status = $('auth-status');
-  $('auth-rows').replaceChildren();
-  setStatus(status, 'No consent table is connected yet, so there are no authorization records to show.');
+  const body = $('auth-rows');
+  body.replaceChildren();
+  setStatus(status, 'Loading…');
+
+  const { data, error } = await supabase
+    .from('consents')
+    .select('user_id, email, consent_ownership, consent_review, consent_terms, terms_version, accepted_at')
+    .order('accepted_at', { ascending: false });
+  if (error) {
+    setStatus(status, `Could not load consent records: ${error.message}`, true);
+    return;
+  }
+  if (!data.length) {
+    setStatus(status, 'No consent records found.');
+    return;
+  }
+
+  const latestByCustomer = new Map();
+  data.forEach((consent) => {
+    const customerId = consent.user_id || consent.email;
+    if (!latestByCustomer.has(customerId)) latestByCustomer.set(customerId, consent);
+  });
+  latestByCustomer.forEach((consent) => {
+    const row = el('tr');
+    row.append(
+      el('td', {}, consent.email),
+      el('td', {}, consent.consent_ownership ? 'Yes' : 'No'),
+      el('td', {}, consent.consent_review ? 'Yes' : 'No'),
+      el('td', {}, consent.consent_terms ? 'Yes' : 'No'),
+      el('td', {}, consent.terms_version),
+      el('td', {}, formatTime(consent.accepted_at))
+    );
+    body.appendChild(row);
+  });
+  setStatus(status, `${latestByCustomer.size} customer consent record(s).`);
 }
 
 // ---------- audit log
@@ -381,7 +523,15 @@ async function init() {
   bind();
   $('admin-clock').textContent = new Date().toLocaleDateString();
   const ok = await checkAccess();
-  if (ok) await loadTickets();
+  if (ok) {
+    await loadTickets();
+    const reviewId = new URLSearchParams(window.location.search).get('review');
+    if (reviewId) {
+      showTab('notices');
+      $('notice-queue').hidden = true;
+      await loadNoticeReview(reviewId);
+    }
+  }
 }
 
 init();
