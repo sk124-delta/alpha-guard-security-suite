@@ -217,12 +217,11 @@ async function loadNotices() {
         : notice.status;
     }
     const history = el('button', { type: 'button', class: 'btn btn-ghost' }, 'History');
-    const evidence = el('a', { href: '#', class: 'btn btn-ghost' }, 'Evidence PDF');
-    evidence.addEventListener('click', (event) => {
-      event.preventDefault();
+    const evidenceBtn = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Evidence PDF');
+    evidenceBtn.addEventListener('click', () => {
       downloadEvidence(notice.id);
     });
-    decision.append(' ', history);
+    decision.append(' ', history, ' ', evidenceBtn);
     if (notice.status === 'ready') {
       const review = el('a', {
         href: `admin.html?review=${encodeURIComponent(notice.id)}`,
@@ -230,8 +229,6 @@ async function loadNotices() {
       }, 'Review');
       decision.append(' ', review);
     }
-    decision.append(' ', evidence);
-
     const links = el('td');
     links.append(
       safeLink(notice.target_url, 'Copy page'),
@@ -303,7 +300,7 @@ async function downloadEvidence(id) {
     }
     const blob = await response.blob();
     const objectUrl = URL.createObjectURL(blob);
-    const link = el('a', { href: objectUrl, download: 'notice-evidence.pdf' });
+    const link = el('a', { href: objectUrl, download: `notice-${id}-evidence.pdf` });
     document.body.appendChild(link);
     link.click();
     link.remove();
