@@ -69,6 +69,10 @@ function showView(name) {
     if (btn.dataset.view === name) btn.setAttribute('aria-current', 'page');
     else btn.removeAttribute('aria-current');
   });
+  if (name === 'dashboard') {
+    loadResults();
+    loadShareStores();
+  }
   window.scrollTo({ top: 0 });
 }
 
@@ -336,10 +340,36 @@ async function handleLogin(event) {
   }
 }
 
+async function postRegistration(user, storeUrl, consent) {
+  // The server checks the session and writes the consent record. Nothing is stored in user metadata.
+  const session = await auth.getCurrentSession();
+  const token = session?.access_token;
+  if (!token || !user?.email) return { email_dispatched: false };
+  const response = await fetch('/api/v1/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      email: user.email,
+      name: user.user_metadata?.full_name || 'User',
+      store_url: storeUrl || '',
+      consent_ownership: consent.ownership === true,
+      consent_review: consent.review === true,
+      consent_terms: consent.terms === true,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || 'Could not complete registration.');
+  return data;
+}
+
 async function handleSignup(event) {
   event.preventDefault();
   const values = validateSignup();
   if (!values) return;
+  const email = values.email;
+  const password = values.password;
+  const fullName = values.name;
+  const storeUrl = values.domain;
   setStatus($('auth-status'), 'Creating your account…');
   try {
     const availability = await fetch('/api/v1/auth/check-availability', {
@@ -352,26 +382,26 @@ async function handleSignup(event) {
       throw new Error(errorText(info, 'This email or store is already registered.'));
     }
 
-    const data = await auth.handleSignUp(values.email, values.password, values.name, values.domain);
-    const session = data?.session || null;
-
-    // Welcome notice. The password is never sent.
-    const headers = { 'Content-Type': 'application/json' };
-    if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
-    fetch('/api/v1/auth/register', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ name: values.name, email: values.email, store_url: values.domain }),
-    }).catch((err) => console.error('Welcome notice failed:', err));
-
-    if (!session) {
-      switchAuth('login');
-      setStatus($('auth-status'), 'Account created. Check your email to confirm your address, then sign in.');
+    const consent = {
+      ownership: document.getElementById('s-consent-ownership')?.checked === true,
+      review: document.getElementById('s-consent-review')?.checked === true,
+      terms: document.getElementById('s-consent-terms')?.checked === true,
+    };
+    if (!consent.ownership || !consent.review || !consent.terms) {
+      setStatus($('auth-status'), 'Please tick all three confirmations to create an account.', true);
       return;
     }
-    applySession(session.user || data.user);
-    $('auth-dialog').close();
-    showView('dashboard');
+
+    const result = await auth.handleSignUp(email, password, fullName, storeUrl);
+    if (result?.session) {
+      await postRegistration({ email, user_metadata: { full_name: fullName } }, storeUrl, consent);
+      applySession(result.session.user || result.user);
+      $('auth-dialog').close();
+      showView('dashboard');
+    } else {
+      switchAuth('login');
+      setStatus($('auth-status'), 'Account created. Confirm your email, then sign in.');
+    }
   } catch (err) {
     setStatus($('auth-status'), err.message || 'Could not create your account.', true);
   }
@@ -440,13 +470,144 @@ function applySession(user) {
   $('user-label').hidden = !currentUser;
   $('sign-in-btn').hidden = Boolean(currentUser);
   $('sign-out-btn').hidden = !currentUser;
-  $('dash-store').textContent = currentUser
-    ? (currentUser.user_metadata?.store_url || label)
-    : 'Your store';
+  $('dash-store').textContent = currentUser ? 'Your stores' : 'Your store';
   $('admin-panel').hidden = !isAdmin;
 
   renderTrial();
   if (!currentUser && !$('view-dashboard').hidden) showView('explorer');
+}
+
+function formatResultTime(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Unknown time' : date.toLocaleString();
+}
+
+async function loadResults() {
+  if (!currentUser) return;
+  const empty = $('results-empty');
+  const list = $('results-list');
+  list.replaceChildren();
+  list.hidden = true;
+  empty.hidden = false;
+  empty.textContent = 'Loading results…';
+
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to view your results.');
+    const response = await fetch('/api/v1/me/results', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(data, 'Could not load results.'));
+    if (!Array.isArray(data)) throw new Error('Could not load results.');
+    if (!data.length) {
+      empty.textContent = "Matches are reviewed before anything is sent. You'll see confirmed results here.";
+      return;
+    }
+
+    data.forEach((result) => {
+      const item = el('li');
+      item.append(
+        el('p', {}, `Target: ${result.target_url || '—'}`),
+        el('p', {}, `Original: ${result.original_url || '—'}`),
+        el('p', {}, result.score == null ? `Status: ${result.status}` : `Score: ${Number(result.score).toFixed(1)}% · Status: ${result.status}`),
+        el('p', {}, result.sent_at ? `Sent: ${formatResultTime(result.sent_at)}` : 'Not sent')
+      );
+      if (Array.isArray(result.history) && result.history.length) {
+        const history = el('ul');
+        result.history.forEach((entry) => {
+          history.appendChild(el('li', {}, `${formatResultTime(entry.created_at)} · ${entry.action}`));
+        });
+        item.append(el('p', {}, 'Notice history'), history);
+      }
+      list.appendChild(item);
+    });
+    list.hidden = false;
+    empty.hidden = true;
+  } catch (err) {
+    empty.textContent = err.message || 'Could not load results right now.';
+  }
+}
+
+async function loadShareStores() {
+  const select = $('share-store');
+  const button = $('share-results');
+  const status = $('share-status');
+  const link = $('share-link');
+  select.replaceChildren();
+  button.disabled = true;
+  select.disabled = true;
+  link.replaceChildren();
+  link.hidden = true;
+
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to share results.');
+    const response = await fetch('/api/v1/me/stores', {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    const stores = await response.json().catch(() => ({}));
+    if (!response.ok || !Array.isArray(stores)) {
+      throw new Error(errorText(stores, 'Could not load your stores.'));
+    }
+    if (!stores.length) {
+      setStatus(status, 'Add a store before sharing results.', true);
+      return;
+    }
+    stores.forEach((store) => {
+      if (store.id == null || typeof store.store_url !== 'string') return;
+      select.appendChild(el('option', { value: String(store.id) }, store.store_url));
+    });
+    if (!select.options.length) throw new Error('No shareable stores were found.');
+    select.disabled = false;
+    button.disabled = false;
+    setStatus(status, '');
+  } catch (err) {
+    setStatus(status, err.message || 'Could not load your stores.', true);
+  }
+}
+
+async function shareResults() {
+  const button = $('share-results');
+  const status = $('share-status');
+  const linkBox = $('share-link');
+  linkBox.replaceChildren();
+  linkBox.hidden = true;
+  if (!$('share-store').value) {
+    setStatus(status, 'Choose a store before creating a share link.', true);
+    return;
+  }
+
+  button.disabled = true;
+  setStatus(status, 'Creating a share link…');
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to share results.');
+    const response = await fetch('/api/v1/me/results/share', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ store_id: Number($('share-store').value) }),
+      cache: 'no-store',
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(data, 'Could not create a share link.'));
+    if (typeof data.token !== 'string' || !data.token) {
+      throw new Error('The server did not return a share link.');
+    }
+    const shareUrl = new URL(`/api/v1/shared/${encodeURIComponent(data.token)}`, window.location.origin);
+    const anchor = el('a', { href: shareUrl.href, target: '_blank', rel: 'noopener noreferrer' }, shareUrl.href);
+    linkBox.append(el('span', {}, 'Share this link: '), anchor);
+    linkBox.hidden = false;
+    setStatus(status, 'This link expires in 14 days.');
+  } catch (err) {
+    setStatus(status, err.message || 'Could not create a share link.', true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function restoreSession() {
@@ -519,6 +680,7 @@ async function prepareDraft(event) {
     target_infringing_url: $('d-target').value.trim(),
     infringing_image_url: $('d-infr-img').value.trim(),
     original_image_url: $('d-orig-img').value.trim(),
+    platform: $('d-platform').value,
   };
   if (!payload.store_id || !isValidEmail(payload.host_abuse_email)
       || !payload.target_infringing_url || !payload.infringing_image_url || !payload.original_image_url) {
@@ -622,6 +784,7 @@ function bindEvents() {
   $('form-forgot').addEventListener('submit', handleForgot);
 
   $('load-notices').addEventListener('click', loadNotices);
+  $('share-results').addEventListener('click', shareResults);
   $('draft-form').addEventListener('submit', prepareDraft);
 }
 

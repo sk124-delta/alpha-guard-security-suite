@@ -2,7 +2,8 @@
   "version": 2,
   "cleanUrls": true,
   "crons": [
-    { "path": "/api/v1/cron/scan", "schedule": "0 6 * * *" }
+    { "path": "/api/v1/cron/scan", "schedule": "0 6 * * *" },
+    { "path": "/api/v1/cron/reports", "schedule": "0 8 * * 1" }
   ],
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index" }

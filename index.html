@@ -102,7 +102,7 @@
         <h2 id="trust-title">What we do and do not do</h2>
         <ul class="trust-list">
           <li>Matches are flagged for human review. Nothing is sent without an explicit confirmation from a signed-in admin.</li>
-          <li>Scans run on a daily schedule. They are not continuous.</li>
+          <li>Scans run once a day. They are not continuous.</li>
           <li>Similarity is not a legal determination. Review all evidence before sending any notice.</li>
         </ul>
       </section>
@@ -182,7 +182,16 @@
 
       <div class="card">
         <h3>Scan results</h3>
-        <p class="muted">No scan results yet. Results appear here after your first catalog scan. Scans run once a day.</p>
+        <p id="results-empty" class="muted">Matches are reviewed before anything is sent. You'll see confirmed results here.</p>
+        <ul id="results-list" hidden></ul>
+        <p class="muted">Results are reviewed by AlphaGuard before any action.</p>
+        <div class="share-controls">
+          <label for="share-store">Store to share</label>
+          <select id="share-store" aria-label="Store to share"></select>
+          <button type="button" id="share-results" class="btn btn-secondary">Share results</button>
+          <p id="share-status" class="status" role="status" aria-live="polite"></p>
+          <p id="share-link" hidden></p>
+        </div>
       </div>
 
       <div class="card">
@@ -212,6 +221,12 @@
             <label>Infringing page URL<input id="d-target" type="url" required></label>
             <label>Infringing image URL<input id="d-infr-img" type="url" required></label>
             <label>Original image URL<input id="d-orig-img" type="url" required></label>
+            <label>Platform
+              <select id="d-platform">
+                <option value="standard">Shopify or standard website</option>
+                <option value="other">Other</option>
+              </select>
+            </label>
           </div>
           <label class="check">
             <input id="d-confirm" type="checkbox">
@@ -258,6 +273,9 @@
       <p id="s-password-error" class="field-error" hidden></p>
       <label>Confirm password<input id="s-confirm" type="password" autocomplete="new-password" minlength="8" required></label>
       <p id="s-confirm-error" class="field-error" hidden></p>
+      <label class="check"><input id="s-consent-ownership" type="checkbox" required> I own, or am authorised to act for, the product images of the store I am adding.</label>
+      <label class="check"><input id="s-consent-review" type="checkbox" required> I will review every match before any notice is approved.</label>
+      <label class="check"><input id="s-consent-terms" type="checkbox" required> I agree to the <a href="terms.html">Terms</a> and <a href="privacy.html">Privacy policy</a>.</label>
       <button type="submit" class="btn btn-primary">Create account</button>
     </form>
 
