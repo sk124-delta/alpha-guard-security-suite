@@ -178,7 +178,7 @@ async function loadNotices() {
   // Highest match first, so the strongest cases are reviewed first.
   const { data, error } = await supabase
     .from('notice_reviews')
-    .select('id, target_url, original_url, score, status, decided_by, created_at')
+    .select('id, target_url, original_url, score, status, decided_by, client_approved_at, created_at')
     .order('score', { ascending: false, nullsFirst: false })
     .order('created_at', { ascending: false })
     .limit(100);
@@ -241,7 +241,9 @@ async function loadNotices() {
       el('td', {}, formatTime(notice.created_at)),
       links,
       el('td', {}, scoreText),
-      el('td', {}, notice.status),
+      el('td', {}, notice.status === 'approved'
+        ? `${notice.status} · Client approved: ${notice.client_approved_at ? 'yes' : 'waiting'}`
+        : notice.status),
       decision
     );
     body.appendChild(row);

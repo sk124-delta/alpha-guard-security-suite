@@ -482,6 +482,85 @@ function formatResultTime(value) {
   return Number.isNaN(date.getTime()) ? 'Unknown time' : date.toLocaleString();
 }
 
+function approvalQueueElements() {
+  let section = $('pending-approval-section');
+  if (!section) {
+    section = el('section', { id: 'pending-approval-section', 'aria-labelledby': 'pending-approval-title' });
+    section.append(
+      el('h3', { id: 'pending-approval-title' }, 'Waiting for your approval'),
+      el(
+        'p',
+        { class: 'warn' },
+        'Approving lets AlphaGuard send this exact notice on your behalf. Nothing is sent without both your approval and ours.'
+      ),
+      el('p', { id: 'pending-approval-status', class: 'status', role: 'status', 'aria-live': 'polite' }),
+      el('ul', { id: 'pending-approval-list' })
+    );
+    const resultsCard = $('results-list').parentElement;
+    resultsCard.insertBefore(section, resultsCard.firstChild);
+  }
+  return {
+    status: $('pending-approval-status'),
+    list: $('pending-approval-list'),
+  };
+}
+
+async function loadPendingApprovals(token) {
+  const { status, list } = approvalQueueElements();
+  list.replaceChildren();
+  setStatus(status, 'Loading…');
+  try {
+    const response = await fetch('/api/v1/me/notices/pending-approval', {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    const notices = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(notices, 'Could not load notices awaiting your approval.'));
+    if (!Array.isArray(notices)) throw new Error('Unexpected response from the server.');
+    if (!notices.length) {
+      setStatus(status, 'No notices waiting for your approval.');
+      return;
+    }
+
+    notices.forEach((notice) => {
+      const item = el('li');
+      item.append(
+        el('p', {}, `Target: ${notice.target_url || '—'}`),
+        el('p', {}, `Original: ${notice.original_url || '—'}`),
+        el('p', {}, notice.score == null ? 'Score unavailable' : `Similarity: ${Number(notice.score).toFixed(1)}%`),
+        el('p', {}, `Found: ${formatResultTime(notice.created_at)}`)
+      );
+      const button = el('button', { type: 'button', class: 'btn btn-primary' }, 'Approve this notice');
+      button.addEventListener('click', () => approveClientNotice(notice.id, button));
+      item.appendChild(button);
+      list.appendChild(item);
+    });
+    setStatus(status, `${notices.length} notice(s) waiting for your approval.`);
+  } catch (err) {
+    setStatus(status, err.message || 'Could not load notices awaiting your approval.', true);
+  }
+}
+
+async function approveClientNotice(id, button) {
+  const { status } = approvalQueueElements();
+  button.disabled = true;
+  setStatus(status, 'Recording your approval…');
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to approve this notice.');
+    const response = await fetch(`/api/v1/me/notices/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(data, 'Could not approve this notice.'));
+    await loadResults();
+  } catch (err) {
+    button.disabled = false;
+    setStatus(status, err.message || 'Could not approve this notice.', true);
+  }
+}
+
 async function loadResults() {
   if (!currentUser) return;
   const empty = $('results-empty');
@@ -494,6 +573,7 @@ async function loadResults() {
   try {
     const token = await accessToken();
     if (!token) throw new Error('Sign in again to view your results.');
+    await loadPendingApprovals(token);
     const response = await fetch('/api/v1/me/results', {
       headers: { Authorization: `Bearer ${token}` },
     });

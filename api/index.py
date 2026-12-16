@@ -44,6 +44,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 import resend
+from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, EmailStr, Field
@@ -96,6 +97,7 @@ ADMIN_ROLES = {"admin", "legal"}
 MAX_BODY_BYTES = 4_000_000
 MAX_REDIRECTS = 3
 DISCLAIMER = "Similarity is not a legal determination. Review all evidence before sending."
+NOTICE_TEXT_VERSION = "2026-12-01-v1"
 # TODO: align these bands with the confirmed prices in src/site-config.js before launch.
 TIER_BANDS = ((500, "Growth Tier"), (2000, "Pro Tier"))
 ENTERPRISE_TIER = "Enterprise Tier"
@@ -140,6 +142,10 @@ class RegisterRequest(BaseModel):
 
 class StoreRequest(BaseModel):
     store_url: str = Field(min_length=1, max_length=2048)
+
+
+class SerpApiKeyRequest(BaseModel):
+    api_key: str
 
 
 class ShareRequest(BaseModel):
@@ -527,6 +533,25 @@ def _sb_request(method: str, path: str, *, json=None, params=None, prefer: str |
     return response.json() if response.content else None
 
 
+def _fernet() -> Fernet:
+    key = os.environ.get("KEY_ENCRYPTION_KEY", "")
+    if not key:
+        raise RuntimeError("Key storage is not configured.")
+    return Fernet(key.encode("ascii"))
+
+
+def _encrypt_key(plain: str) -> str:
+    return _fernet().encrypt(plain.encode("utf-8")).decode("ascii")
+
+
+def _decrypt_key(token: str) -> str:
+    return _fernet().decrypt(token.encode("ascii")).decode("utf-8")
+
+
+def _key_last4(plain: str) -> str:
+    return plain[-4:]
+
+
 def _audit(actor: str, action: str, target_id: str) -> None:
     _sb_request(
         "POST",
@@ -605,6 +630,127 @@ def add_my_store(body: StoreRequest, request: Request):
     }
 
 
+def _owned_store(store_id: str, user_id: str) -> dict:
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "id": f"eq.{store_id}",
+            "user_id": f"eq.{user_id}",
+            "select": "id,serpapi_key_ciphertext,serpapi_key_last4,serpapi_key_source",
+            "limit": "1",
+        },
+    ) or []
+    if not stores:
+        raise HTTPException(status_code=404, detail="Store not found.")
+    return stores[0]
+
+
+def _verify_serpapi_key(api_key: str) -> None:
+    try:
+        response = requests.get(
+            "https://serpapi.com/search",
+            params={
+                "engine": "google",
+                "q": "AlphaGuard API key validation",
+                "num": "1",
+                "api_key": api_key,
+            },
+            timeout=(5, 10),
+            allow_redirects=False,
+        )
+    except requests.RequestException:
+        raise HTTPException(status_code=503, detail="Could not verify this SerpApi key right now.") from None
+
+    if response.status_code in {400, 401, 403, 422}:
+        raise HTTPException(status_code=422, detail="This SerpApi key was not accepted.")
+    if response.status_code != 200:
+        raise HTTPException(status_code=503, detail="Could not verify this SerpApi key right now.")
+    try:
+        result = response.json()
+    except ValueError:
+        raise HTTPException(status_code=503, detail="Could not verify this SerpApi key right now.") from None
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=503, detail="Could not verify this SerpApi key right now.")
+    search_metadata = result.get("search_metadata")
+    if result.get("error") or (
+        isinstance(search_metadata, dict) and search_metadata.get("status") == "Error"
+    ):
+        raise HTTPException(status_code=422, detail="This SerpApi key was not accepted.")
+    if not isinstance(search_metadata, dict) or search_metadata.get("status") != "Success":
+        raise HTTPException(status_code=503, detail="Could not verify this SerpApi key right now.")
+
+
+@app.post("/api/v1/me/stores/{store_id}/serpapi-key")
+def save_store_serpapi_key(store_id: str, body: SerpApiKeyRequest, request: Request):
+    user = _require_signed_in_user(request)
+    _owned_store(store_id, user["id"])
+    api_key = body.api_key.strip()
+    if not 20 <= len(api_key) <= 128:
+        raise HTTPException(status_code=422, detail="SerpApi keys must be 20 to 128 characters.")
+
+    try:
+        _fernet()
+    except (RuntimeError, ValueError, UnicodeEncodeError):
+        raise HTTPException(status_code=503, detail="Key storage is not configured.") from None
+    _verify_serpapi_key(api_key)
+    try:
+        ciphertext = _encrypt_key(api_key)
+    except (RuntimeError, ValueError, UnicodeEncodeError):
+        raise HTTPException(status_code=503, detail="Key storage is not configured.") from None
+
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/stores",
+        params={"id": f"eq.{store_id}", "user_id": f"eq.{user['id']}"},
+        json={
+            "serpapi_key_ciphertext": ciphertext,
+            "serpapi_key_last4": _key_last4(api_key),
+            "serpapi_key_source": "customer",
+        },
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Store not found.")
+    _audit(user["id"], "serpapi_key:saved", store_id)
+    return {"status": "saved", "last4": _key_last4(api_key)}
+
+
+@app.delete("/api/v1/me/stores/{store_id}/serpapi-key")
+def remove_store_serpapi_key(store_id: str, request: Request):
+    user = _require_signed_in_user(request)
+    _owned_store(store_id, user["id"])
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/stores",
+        params={"id": f"eq.{store_id}", "user_id": f"eq.{user['id']}"},
+        json={
+            "serpapi_key_ciphertext": None,
+            "serpapi_key_last4": None,
+            "serpapi_key_source": "platform",
+        },
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Store not found.")
+    _audit(user["id"], "serpapi_key:removed", store_id)
+    return {"status": "removed"}
+
+
+@app.get("/api/v1/me/stores/{store_id}/serpapi-key-status")
+def store_serpapi_key_status(store_id: str, request: Request):
+    user = _require_signed_in_user(request)
+    store = _owned_store(store_id, user["id"])
+    source = store.get("serpapi_key_source") or "platform"
+    if source == "customer":
+        if not store.get("serpapi_key_ciphertext") or not store.get("serpapi_key_last4"):
+            raise HTTPException(status_code=503, detail="Stored key status is unavailable.")
+        return {"source": "customer", "last4": store["serpapi_key_last4"]}
+    if source != "platform":
+        raise HTTPException(status_code=503, detail="Stored key status is unavailable.")
+    return {"source": source, "last4": None}
+
+
 @app.get("/api/v1/me/results")
 def my_results(request: Request):
     user = _require_signed_in_user(request)
@@ -677,6 +823,86 @@ def my_results(request: Request):
         for notice in notices
         if notice.get("status") in {"approved", "sending", "sent", "send_failed"}
     ]
+
+
+@app.get("/api/v1/me/notices/pending-approval")
+def my_notices_pending_approval(request: Request):
+    user = _require_signed_in_user(request)
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={"user_id": f"eq.{user['id']}", "select": "id", "limit": "1000"},
+    ) or []
+    store_ids = [str(store["id"]) for store in stores if store.get("id") is not None]
+    if not store_ids:
+        return []
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "store_id": f"in.({','.join(store_ids)})",
+            "status": "eq.approved",
+            "client_approved_at": "is.null",
+            "select": "id,target_url,original_url,score,created_at",
+            "order": "created_at.desc",
+            "limit": "1000",
+        },
+    ) or []
+    return JSONResponse(content=notices, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/v1/me/notices/{notice_id}/approve")
+def approve_my_notice(notice_id: str, request: Request):
+    user = _require_signed_in_user(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,store_id,status,client_approved_at",
+            "limit": "1",
+        },
+    ) or []
+    if not notices:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = notices[0]
+
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "id": f"eq.{notice.get('store_id')}",
+            "user_id": f"eq.{user['id']}",
+            "select": "id",
+            "limit": "1",
+        },
+    ) or []
+    if not stores:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    if notice.get("status") != "approved":
+        raise HTTPException(status_code=409, detail="AlphaGuard has not approved this notice yet.")
+    if notice.get("client_approved_at"):
+        return {"status": "approved_by_client"}
+
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params={"id": f"eq.{notice_id}", "client_approved_at": "is.null"},
+        json={
+            "client_approved_at": datetime.now(timezone.utc).isoformat(),
+            "client_approved_by": user["id"],
+            "approval_version": NOTICE_TEXT_VERSION,
+        },
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="This notice has already been approved.")
+    _audit(user["id"], "client:approved", notice_id)
+    return {"status": "approved_by_client"}
 
 
 @app.post("/api/v1/me/results/share")
@@ -1318,6 +1544,25 @@ def send_notice(notice_id: str, request: Request):
     actor = admin.get("email") or "unknown"
     if not UUID_PATTERN.fullmatch(notice_id):
         raise HTTPException(status_code=422, detail="Invalid notice id.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "client_approved_at,approval_version",
+            "limit": "1",
+        },
+    ) or []
+    if (
+        not notices
+        or not notices[0].get("client_approved_at")
+        or notices[0].get("approval_version") != NOTICE_TEXT_VERSION
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The client must approve this notice before it can be sent.",
+        )
     if not RESEND_API_KEY or not LEGAL_SENDER:
         raise HTTPException(status_code=503, detail="Email sending is not configured.")
 
@@ -1325,7 +1570,12 @@ def send_notice(notice_id: str, request: Request):
     claimed = _sb_request(
         "PATCH",
         "/rest/v1/notice_reviews",
-        params={"id": f"eq.{notice_id}", "status": "eq.approved"},
+        params={
+            "id": f"eq.{notice_id}",
+            "status": "eq.approved",
+            "client_approved_at": "not.is.null",
+            "approval_version": f"eq.{NOTICE_TEXT_VERSION}",
+        },
         json={"status": "sending"},
         prefer="return=representation",
     )
