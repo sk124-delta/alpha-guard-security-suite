@@ -609,6 +609,105 @@ async function loadResults() {
   }
 }
 
+function renderStoreSerpApiKeys(stores, token) {
+  let container = $('store-serpapi-key-settings');
+  if (!container) {
+    container = el('div', { id: 'store-serpapi-key-settings' });
+    const resultsCard = $('results-list').parentElement;
+    $('view-dashboard').insertBefore(container, resultsCard);
+  }
+  container.replaceChildren();
+
+  stores.forEach((store) => {
+    if (store.id == null) return;
+    const storeId = String(store.id);
+    const section = el('section', { class: 'card', 'aria-label': 'SerpApi key settings' });
+    const input = el('input', { type: 'password', autocomplete: 'off' });
+    const label = el('label', {}, 'SerpApi key');
+    const status = el('p', { class: 'status', role: 'status', 'aria-live': 'polite' });
+    const saveButton = el('button', { type: 'button', class: 'btn btn-primary' }, 'Save key');
+    const removeButton = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Remove key');
+    label.appendChild(input);
+
+    section.append(
+      el('h3', {}, 'SerpApi key (optional)'),
+      el('p', {}, typeof store.store_url === 'string' ? store.store_url : `Store ${storeId}`),
+      el('p', {}, "Use your own SerpApi key to pay for your own searches. Leave it empty to use AlphaGuard's key."),
+      label,
+      saveButton,
+      removeButton,
+      status
+    );
+    container.appendChild(section);
+
+    const endpoint = `/api/v1/me/stores/${encodeURIComponent(storeId)}/serpapi-key`;
+    const buttons = [saveButton, removeButton];
+
+    async function loadStatus() {
+      try {
+        const response = await fetch(`${endpoint}-status`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(errorText(data, 'Could not load the SerpApi key status.'));
+        if (data.source === 'customer' && typeof data.last4 === 'string') {
+          setStatus(status, `Key saved, ending in ${data.last4}.`);
+        } else if (data.source === 'platform') {
+          setStatus(status, "Using AlphaGuard's key.");
+        } else {
+          throw new Error('Unexpected response from the server.');
+        }
+      } catch (err) {
+        setStatus(status, err.message || 'Could not load the SerpApi key status.', true);
+      }
+    }
+
+    saveButton.addEventListener('click', async () => {
+      buttons.forEach((button) => { button.disabled = true; });
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ api_key: input.value.trim() }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(errorText(data, 'Could not save the SerpApi key.'));
+        if (typeof data.last4 !== 'string') throw new Error('The server did not return the saved key suffix.');
+        input.value = '';
+        setStatus(status, `Key saved, ending in ${data.last4}.`);
+      } catch (err) {
+        setStatus(status, err.message || 'Could not save the SerpApi key.', true);
+      } finally {
+        buttons.forEach((button) => { button.disabled = false; });
+      }
+    });
+
+    removeButton.addEventListener('click', async () => {
+      buttons.forEach((button) => { button.disabled = true; });
+      try {
+        const response = await fetch(endpoint, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(errorText(data, 'Could not remove the SerpApi key.'));
+        input.value = '';
+        setStatus(status, "Using AlphaGuard's key.");
+      } catch (err) {
+        setStatus(status, err.message || 'Could not remove the SerpApi key.', true);
+      } finally {
+        buttons.forEach((button) => { button.disabled = false; });
+      }
+    });
+
+    loadStatus();
+  });
+}
+
 async function loadShareStores() {
   const select = $('share-store');
   const button = $('share-results');
@@ -631,6 +730,7 @@ async function loadShareStores() {
     if (!response.ok || !Array.isArray(stores)) {
       throw new Error(errorText(stores, 'Could not load your stores.'));
     }
+    renderStoreSerpApiKeys(stores, token);
     if (!stores.length) {
       setStatus(status, 'Add a store before sharing results.', true);
       return;
