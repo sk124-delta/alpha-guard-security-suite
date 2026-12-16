@@ -77,6 +77,19 @@
         </dl>
       </figure>
 
+      <section class="section" aria-labelledby="free-check-title">
+        <h2 id="free-check-title">Check one Shopify store for free</h2>
+        <p class="muted">Enter a Shopify store URL for a free check. Scans run once a day.</p>
+        <form id="free-store-check-form" class="card" novalidate>
+          <label for="free-check-url">Shopify store URL</label>
+          <input id="free-check-url" type="url" placeholder="https://yourstore.myshopify.com" autocomplete="url" aria-describedby="free-check-error">
+          <p id="free-check-error" class="field-error" hidden></p>
+          <p id="free-check-status" class="status" role="status" aria-live="polite"></p>
+          <button type="submit" id="free-check-button" class="btn btn-primary">Check store</button>
+          <div id="free-check-result" aria-live="polite"></div>
+        </form>
+      </section>
+
       <section id="explorer-section" class="section" aria-labelledby="explorer-title">
         <h2 id="explorer-title">Industry explorer</h2>
         <p class="muted">Choose a sector to see the categories it covers. All four sectors are shown equally.</p>
@@ -89,7 +102,7 @@
       <section class="section" aria-labelledby="how-title">
         <h2 id="how-title">How it works</h2>
         <ol class="how-list">
-          <li><h3>1. Scan</h3><p class="muted">Your catalog images are checked against reverse image search once a day.</p></li>
+          <li><h3>1. Scan</h3><p class="muted">Your catalog images are checked against reverse image search. Scans run once a day.</p></li>
           <li><h3>2. Detect</h3><p class="muted">Perceptual hashes compare images and flag likely matches for review.</p></li>
           <li><h3>3. Verify</h3><p class="muted">Each match is recorded with its URLs and similarity score.</p></li>
           <li><h3>4. Takedown</h3>
@@ -295,6 +308,7 @@
         <a href="contact.html">Contact</a>
         <a href="privacy.html">Privacy</a>
         <a href="terms.html">Terms</a>
+        <a href="limits.html">Limits</a>
         <a href="refund.html">Refunds</a>
       </nav>
       <span>&copy; 2026 AlphaGuard Security Suite. All rights reserved.</span>
