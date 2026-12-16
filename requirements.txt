@@ -9,3 +9,4 @@ python-whois==0.9.5
 pillow==10.4.0
 imagehash==4.3.1
 reportlab<5
+cryptography
