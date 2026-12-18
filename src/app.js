@@ -833,9 +833,9 @@ async function loadNotices() {
     notices.forEach((n) => {
       const row = el('tr');
       row.append(
-        el('td', {}, `#${n.notice_id ?? ''} · ${n.target_infringing_url ?? ''}`),
-        el('td', {}, n.recipient ?? ''),
-        el('td', {}, n.similarity_score != null ? `${n.similarity_score}%` : ''),
+        el('td', {}, `#${n.id ?? ''} · ${n.target_url ?? ''}`),
+        el('td', {}, n.original_url ?? ''),
+        el('td', {}, n.score != null ? `${n.score}%` : ''),
         el('td', {}, n.status ?? '')
       );
       body.appendChild(row);
