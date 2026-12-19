@@ -982,6 +982,53 @@ function bindEvents() {
 
   $('load-notices').addEventListener('click', loadNotices);
   $('share-results').addEventListener('click', shareResults);
+  $('connect-store-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const input = $('connect-store-url');
+    const error = $('connect-store-error');
+    const status = $('connect-store-status');
+    const storeUrl = input.value.trim();
+    error.textContent = '';
+    error.hidden = true;
+    if (!storeUrl) {
+      error.textContent = 'Enter your store address.';
+      error.hidden = false;
+      return;
+    }
+
+    const session = await auth.getCurrentSession();
+    if (!session?.access_token) {
+      status.textContent = 'Sign in again to connect a store.';
+      return;
+    }
+
+    const button = $('connect-store-button');
+    button.disabled = true;
+    let data = {};
+    try {
+      const response = await fetch('/api/v1/me/stores', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ store_url: storeUrl }),
+      });
+      data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        status.textContent = errorText(data, 'Could not connect the store.');
+        return;
+      }
+
+      input.value = '';
+      status.textContent = 'Store connected. The first scan has started. Possible copies will appear here once reviewed.';
+      await loadShareStores();
+    } catch {
+      status.textContent = errorText(data, 'Could not connect the store.');
+    } finally {
+      button.disabled = false;
+    }
+  });
   $('draft-form').addEventListener('submit', prepareDraft);
 }
 
