@@ -83,6 +83,7 @@ function renderSectors() {
   grid.replaceChildren();
   cfg.SECTORS.forEach((sector) => {
     const count = cfg.productsInSector(sector.key).length;
+    const countLabel = count === 1 ? '1 protected category' : `${count} protected categories`;
     const btn = el('button', {
       type: 'button',
       class: 'sector-btn',
@@ -90,7 +91,7 @@ function renderSectors() {
       'data-sector': sector.key,
     });
     btn.append(
-      el('span', { class: 'count' }, `${count} protected categories`),
+      el('span', { class: 'count' }, countLabel),
       el('span', { class: 'sector-title' }, sector.label),
       el('span', { class: 'sector-blurb' }, sector.blurb)
     );
@@ -100,15 +101,19 @@ function renderSectors() {
 
 function productCard(product) {
   const card = el('article', { class: 'product' });
-  let tier = 'Plan pending';
+  let tier = '';
   if (product.tier && cfg.TIERS[product.tier]) tier = cfg.TIERS[product.tier].name;
   else if (product.shield && cfg.SHIELDS[product.shield]) tier = cfg.SHIELDS[product.shield].name;
   const price = product.priceUsd == null
-    ? 'Price pending'
+    ? 'Price on request'
     : `${cfg.formatUsd(product.priceUsd)} per month`;
 
   card.append(el('h4', {}, product.name), el('p', {}, product.description));
-  card.append(el('p', { class: 'meta' }, `${tier} · ${price}`));
+  card.append(el('p', { class: 'meta' }, [tier, price].filter(Boolean).join(' · ')));
+  if (product.priceUsd == null) {
+    if (!product.gumroadUrl) card.append(el('p', { class: 'muted' }, 'Checkout link pending'));
+    return card;
+  }
   if (product.gumroadUrl) {
     card.append(el('a', {
       class: 'btn btn-secondary',
@@ -180,8 +185,7 @@ function nextFromStep1() {
   goToStep(2);
 }
 
-function renderResult() {
-  const box = $('scan-result');
+function renderResult(box = $('scan-result')) {
   box.replaceChildren();
   const r = scanResult;
 
@@ -213,11 +217,11 @@ function renderResult() {
     'Plan prices are listed in the explorer. Your trial starts once you have an account.'));
 }
 
-async function runScan() {
-  const status = $('scan-status');
-  const input = $('ob-url');
+async function runScan(options = {}) {
+  const status = options.status || $('scan-status');
+  const input = options.input || $('ob-url');
   const domain = normalizeDomain(input.value);
-  const errorBox = $('ob-url-error');
+  const errorBox = options.errorBox || $('ob-url-error');
 
   if (!domain || !isValidDomain(domain)) {
     input.setAttribute('aria-invalid', 'true');
@@ -229,7 +233,8 @@ async function runScan() {
   input.removeAttribute('aria-invalid');
   errorBox.hidden = true;
 
-  const button = $('run-scan');
+  const button = options.button || $('run-scan');
+  const resultBox = options.resultBox || $('scan-result');
   button.disabled = true;
   setStatus(status, 'Checking your public store pages…');
 
@@ -247,9 +252,9 @@ async function runScan() {
       throw new Error(errorText(data, 'The inspection service is unavailable right now.'));
     }
     scanResult = { domain, ...data };
-    renderResult();
+    renderResult(resultBox);
     setStatus(status, 'Inspection complete.');
-    goToStep(3);
+    if (options.navigateToResult !== false) goToStep(3);
   } catch (err) {
     const message = err.name === 'AbortError'
       ? 'The check took too long. Please try again.'
@@ -828,9 +833,9 @@ async function loadNotices() {
     notices.forEach((n) => {
       const row = el('tr');
       row.append(
-        el('td', {}, `#${n.notice_id ?? ''} · ${n.target_infringing_url ?? ''}`),
-        el('td', {}, n.recipient ?? ''),
-        el('td', {}, n.similarity_score != null ? `${n.similarity_score}%` : ''),
+        el('td', {}, `#${n.id ?? ''} · ${n.target_url ?? ''}`),
+        el('td', {}, n.original_url ?? ''),
+        el('td', {}, n.score != null ? `${n.score}%` : ''),
         el('td', {}, n.status ?? '')
       );
       body.appendChild(row);
@@ -939,6 +944,18 @@ function bindEvents() {
   $('sector-grid').addEventListener('click', (event) => {
     const btn = event.target.closest('[data-sector]');
     if (btn) selectSector(btn.dataset.sector);
+  });
+
+  $('free-store-check-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    runScan({
+      input: $('free-check-url'),
+      errorBox: $('free-check-error'),
+      status: $('free-check-status'),
+      button: $('free-check-button'),
+      resultBox: $('free-check-result'),
+      navigateToResult: false,
+    });
   });
 
   $('ob-sector').addEventListener('change', fillNiches);

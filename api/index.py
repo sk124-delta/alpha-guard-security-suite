@@ -1172,6 +1172,20 @@ def run_scan_cycle() -> dict:
                 if similarity < MATCH_THRESHOLD:
                     continue
                 try:
+                    if access == "trial":
+                        created_after = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+                        recent_drafts = _sb_request(
+                            "GET",
+                            "/rest/v1/notice_reviews",
+                            params={
+                                "store_id": f"eq.{store['id']}",
+                                "created_at": f"gte.{created_after}",
+                                "select": "id",
+                            },
+                        ) or []
+                        if len(recent_drafts) >= 1:
+                            logger.info("Skipped store %s: trial daily limit", store["id"])
+                            continue
                     row = _match_row(store, original, match["url"], similarity, host)
                     _sb_request(
                         "POST",
@@ -1504,6 +1518,38 @@ def set_contact(notice_id: str, body: ContactRequest, request: Request):
 def execute_takedown(body: TakedownRequest, request: Request):
     admin = _require_admin(request)
     actor = admin.get("email") or "unknown"
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "id": f"eq.{body.store_id}",
+            "select": "id,user_id,trial_ends_at",
+            "limit": "1",
+        },
+    ) or []
+    if not stores:
+        raise HTTPException(status_code=404, detail="Store not found.")
+    store = stores[0]
+    access = _owner_access(store.get("user_id"), store.get("trial_ends_at"))
+    if access == "blocked":
+        raise HTTPException(
+            status_code=403,
+            detail="Trial ended. Choose a plan to create new checks.",
+        )
+    if access == "trial":
+        created_after = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        recent_drafts = _sb_request(
+            "GET",
+            "/rest/v1/notice_reviews",
+            params={
+                "store_id": f"eq.{body.store_id}",
+                "created_at": f"gte.{created_after}",
+                "select": "id",
+            },
+        ) or []
+        if len(recent_drafts) >= 1:
+            raise HTTPException(status_code=429, detail="Trial stores can create one draft every 24 hours.")
+
     try:
         draft = create_dmca_notice_draft(
             host_abuse_email=str(body.host_abuse_email),
@@ -1519,6 +1565,7 @@ def execute_takedown(body: TakedownRequest, request: Request):
         "POST",
         "/rest/v1/notice_reviews",
         json={
+            "store_id": body.store_id,
             "target_url": body.target_infringing_url,
             "original_url": body.original_image_url,
             "status": "ready",
