@@ -199,6 +199,13 @@
         <ul id="results-list" hidden></ul>
         <p class="muted">Results are reviewed by AlphaGuard before any action.</p>
         <div class="share-controls">
+          <form id="connect-store-form">
+            <label for="connect-store-url">Store address</label>
+            <input id="connect-store-url" type="text" placeholder="yourstore.com" autocomplete="url">
+            <p id="connect-store-error" class="field-error" hidden></p>
+            <p id="connect-store-status" class="status" role="status" aria-live="polite"></p>
+            <button type="submit" id="connect-store-button" class="btn btn-primary">Connect and scan</button>
+          </form>
           <label for="share-store">Store to share</label>
           <select id="share-store" aria-label="Store to share"></select>
           <button type="button" id="share-results" class="btn btn-secondary">Share results</button>
