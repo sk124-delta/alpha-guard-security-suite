@@ -725,26 +725,38 @@ async function loadShareStores() {
   link.hidden = true;
 
   try {
-    const token = await accessToken();
-    if (!token) throw new Error('Sign in again to share results.');
+    const session = await auth.getCurrentSession();
+    const token = session?.access_token;
+    if (!token) {
+      setStatus(status, 'Sign in again.', true);
+      return;
+    }
     const response = await fetch('/api/v1/me/stores', {
       headers: { Authorization: `Bearer ${token}` },
       cache: 'no-store',
     });
-    const stores = await response.json().catch(() => ({}));
-    if (!response.ok || !Array.isArray(stores)) {
-      throw new Error(errorText(stores, 'Could not load your stores.'));
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      setStatus(status, errorText(data, 'Could not load your stores.'), true);
+      return;
     }
-    renderStoreSerpApiKeys(stores, token);
-    if (!stores.length) {
+    if (!Array.isArray(data)) throw new Error('Could not load your stores.');
+    renderStoreSerpApiKeys(data, token);
+    if (!data.length) {
+      const option = document.createElement('option');
+      option.disabled = true;
+      option.textContent = 'Add a store first';
+      select.appendChild(option);
       setStatus(status, 'Add a store before sharing results.', true);
       return;
     }
-    stores.forEach((store) => {
-      if (store.id == null || typeof store.store_url !== 'string') return;
-      select.appendChild(el('option', { value: String(store.id) }, store.store_url));
+    data.forEach((store) => {
+      const option = document.createElement('option');
+      option.value = String(store.id);
+      option.textContent = store.store_url;
+      select.appendChild(option);
     });
-    if (!select.options.length) throw new Error('No shareable stores were found.');
+    select.selectedIndex = 0;
     select.disabled = false;
     button.disabled = false;
     setStatus(status, '');
@@ -754,15 +766,16 @@ async function loadShareStores() {
 }
 
 async function shareResults() {
+  const storeId = $('share-store').value;
   const button = $('share-results');
   const status = $('share-status');
   const linkBox = $('share-link');
-  linkBox.replaceChildren();
-  linkBox.hidden = true;
-  if (!$('share-store').value) {
-    setStatus(status, 'Choose a store before creating a share link.', true);
+  if (!storeId) {
+    setStatus(status, 'Choose a store first.', true);
     return;
   }
+  linkBox.replaceChildren();
+  linkBox.hidden = true;
 
   button.disabled = true;
   setStatus(status, 'Creating a share link…');
@@ -775,7 +788,7 @@ async function shareResults() {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ store_id: Number($('share-store').value) }),
+      body: JSON.stringify({ store_id: Number(storeId) }),
       cache: 'no-store',
     });
     const data = await response.json().catch(() => ({}));
