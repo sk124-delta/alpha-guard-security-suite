@@ -720,37 +720,49 @@ async function loadShareStores() {
   select.replaceChildren();
   button.disabled = true;
 
+  let token = null;
   try {
-    const token = await accessToken();
-    if (!token) {
-      setStatus(status, 'Sign in again.', true);
-      return;
-    }
+    token = await accessToken();
+  } catch (err) {
+    setStatus(status, 'Could not read your sign-in session.', true);
+    return;
+  }
+  if (!token) {
+    setStatus(status, 'Sign in again.', true);
+    return;
+  }
+
+  let stores;
+  try {
     const response = await fetch('/api/v1/me/stores', {
       headers: { Authorization: `Bearer ${token}` },
       cache: 'no-store',
     });
-    const data = await response.json().catch(() => []);
-    if (!response.ok || !Array.isArray(data)) {
-      setStatus(status, errorText(data, 'Could not load your stores.'), true);
+    stores = await response.json().catch(() => null);
+    if (!response.ok || !Array.isArray(stores)) {
+      setStatus(status, errorText(stores, 'Could not load your stores.'), true);
       return;
     }
-    data.forEach((store) => {
-      const option = document.createElement('option');
-      option.value = String(store.id);
-      option.textContent = store.store_url;
-      select.appendChild(option);
-    });
-    if (data.length) {
-      select.value = String(data[0].id);
-      button.disabled = false;
-      setStatus(status, `${data.length} store(s) loaded.`);
-    } else {
-      setStatus(status, 'Add a store before sharing results.', true);
-    }
   } catch (err) {
-    setStatus(status, err.message || 'Could not load your stores.', true);
+    setStatus(status, 'Could not reach the server to load your stores.', true);
+    return;
   }
+
+  if (!stores.length) {
+    setStatus(status, 'Add a store before sharing results.', true);
+    return;
+  }
+
+  stores.forEach((store) => {
+    const option = document.createElement('option');
+    option.value = String(store.id);
+    option.textContent = store.store_url;
+    select.appendChild(option);
+  });
+  select.value = String(stores[0].id);
+  button.disabled = false;
+  setStatus(status, `${stores.length} store(s) loaded.`);
+  renderStoreSerpApiKeys(stores, token);
 }
 
 async function shareResults() {
