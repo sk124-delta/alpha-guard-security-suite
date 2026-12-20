@@ -753,10 +753,11 @@ async function loadShareStores() {
     data.forEach((store) => {
       const option = document.createElement('option');
       option.value = String(store.id);
+      option.disabled = false;
       option.textContent = store.store_url;
       select.appendChild(option);
     });
-    select.selectedIndex = 0;
+    if (select.options.length) select.value = select.options[0].value;
     select.disabled = false;
     button.disabled = false;
     setStatus(status, '');
@@ -766,11 +767,12 @@ async function loadShareStores() {
 }
 
 async function shareResults() {
-  const storeId = $('share-store').value;
+  const selectedValue = $('share-store').value;
   const button = $('share-results');
   const status = $('share-status');
   const linkBox = $('share-link');
-  if (!storeId) {
+  if (!selectedValue) { setStatus($('share-status'), 'Choose a store first.', true); return; }
+  if (Number.isNaN(Number(selectedValue))) {
     setStatus(status, 'Choose a store first.', true);
     return;
   }
@@ -788,7 +790,7 @@ async function shareResults() {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ store_id: Number(storeId) }),
+      body: JSON.stringify({ store_id: Number(selectedValue) }),
       cache: 'no-store',
     });
     const data = await response.json().catch(() => ({}));
