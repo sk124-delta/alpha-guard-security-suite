@@ -491,9 +491,16 @@ def send_reset(body: ResetRequest):
         _send_mail(
             email,
             "Reset your AlphaGuard password",
-            "<p>We received a request to reset your password.</p>"
-            f'<p><a href="{html.escape(link, quote=True)}">Reset your password</a></p>'
-            "<p>If you did not request this, you can ignore this email.</p>",
+            '<div style="margin:0;padding:32px 16px;background-color:#F5F2EB;">'
+            '<div style="max-width:600px;margin:0 auto;padding:32px;background-color:#EDE8DC;">'
+            '<p style="margin:0 0 24px;color:#1A1A1A;">We received a request to reset your password.</p>'
+            f'<h1 style="margin:0 0 24px;"><a href="{html.escape(link, quote=True)}" '
+            'style="display:inline-block;padding:12px 24px;border-radius:6px;'
+            'background-color:#B3261E;color:#F5F2EB;font-weight:bold;text-decoration:none;">'
+            'Reset your password</a></h1>'
+            '<p style="margin:24px 0 0;color:#4A4740;">'
+            'If you did not request this, you can ignore this email.</p>'
+            '</div></div>',
         )
         return GENERIC_RESET
     except Exception:
