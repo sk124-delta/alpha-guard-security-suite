@@ -78,6 +78,12 @@ export async function handleSignIn(email, password) {
   return data;
 }
 
+export async function handlePasswordUpdate(newPassword) {
+  const sb = requireClient();
+  const { error } = await sb.auth.updateUser({ password: newPassword });
+  if (error) authError(error, 'Could not update your password.');
+}
+
 export async function handleSignOut() {
   const sb = requireClient();
   const { error } = await sb.auth.signOut();
