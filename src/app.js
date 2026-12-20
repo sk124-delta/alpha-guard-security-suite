@@ -717,16 +717,11 @@ async function loadShareStores() {
   const select = $('share-store');
   const button = $('share-results');
   const status = $('share-status');
-  const link = $('share-link');
   select.replaceChildren();
   button.disabled = true;
-  select.disabled = true;
-  link.replaceChildren();
-  link.hidden = true;
 
   try {
-    const session = await auth.getCurrentSession();
-    const token = session?.access_token;
+    const token = await accessToken();
     if (!token) {
       setStatus(status, 'Sign in again.', true);
       return;
@@ -735,32 +730,24 @@ async function loadShareStores() {
       headers: { Authorization: `Bearer ${token}` },
       cache: 'no-store',
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
+    const data = await response.json().catch(() => []);
+    if (!response.ok || !Array.isArray(data)) {
       setStatus(status, errorText(data, 'Could not load your stores.'), true);
-      return;
-    }
-    if (!Array.isArray(data)) throw new Error('Could not load your stores.');
-    renderStoreSerpApiKeys(data, token);
-    if (!data.length) {
-      const option = document.createElement('option');
-      option.disabled = true;
-      option.textContent = 'Add a store first';
-      select.appendChild(option);
-      setStatus(status, 'Add a store before sharing results.', true);
       return;
     }
     data.forEach((store) => {
       const option = document.createElement('option');
       option.value = String(store.id);
-      option.disabled = false;
       option.textContent = store.store_url;
       select.appendChild(option);
     });
-    if (select.options.length) select.value = select.options[0].value;
-    select.disabled = false;
-    button.disabled = false;
-    setStatus(status, '');
+    if (data.length) {
+      select.value = String(data[0].id);
+      button.disabled = false;
+      setStatus(status, `${data.length} store(s) loaded.`);
+    } else {
+      setStatus(status, 'Add a store before sharing results.', true);
+    }
   } catch (err) {
     setStatus(status, err.message || 'Could not load your stores.', true);
   }
