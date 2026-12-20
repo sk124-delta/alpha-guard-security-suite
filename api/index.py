@@ -491,16 +491,24 @@ def send_reset(body: ResetRequest):
         _send_mail(
             email,
             "Reset your AlphaGuard password",
-            '<div style="margin:0;padding:32px 16px;background-color:#F5F2EB;">'
-            '<div style="max-width:600px;margin:0 auto;padding:32px;background-color:#EDE8DC;">'
-            '<p style="margin:0 0 24px;color:#1A1A1A;">We received a request to reset your password.</p>'
-            f'<h1 style="margin:0 0 24px;"><a href="{html.escape(link, quote=True)}" '
-            'style="display:inline-block;padding:12px 24px;border-radius:6px;'
-            'background-color:#B3261E;color:#F5F2EB;font-weight:bold;text-decoration:none;">'
-            'Reset your password</a></h1>'
-            '<p style="margin:24px 0 0;color:#4A4740;">'
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            'style="width:100%;background-color:#111111;padding:32px 16px;">'
+            '<tr><td align="center">'
+            '<table role="presentation" width="560" cellpadding="0" cellspacing="0" '
+            'style="max-width:560px;width:100%;background-color:#1c1b18;border:1px solid #2a2823;padding:32px;">'
+            '<tr><td>'
+            '<h1 style="margin:0 0 16px;font-size:22px;font-weight:bold;color:#f4efe6;">'
+            'Reset your password</h1>'
+            '<p style="margin:0 0 24px;color:#f4efe6;font-size:15px;line-height:1.5;">'
+            'We received a request to reset your password. Follow the link below to choose a new one.</p>'
+            f'<a href="{html.escape(link, quote=True)}" '
+            'style="display:inline-block;background-color:#b3261e;color:#ffffff;'
+            'font-weight:bold;padding:12px 24px;border-radius:6px;text-decoration:none;">'
+            'Reset Password</a>'
+            '<p style="margin:24px 0 0;color:#a8a296;font-size:12px;">'
             'If you did not request this, you can ignore this email.</p>'
-            '</div></div>',
+            '</td></tr></table>'
+            '</td></tr></table>',
         )
         return GENERIC_RESET
     except Exception:
