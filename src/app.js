@@ -766,18 +766,17 @@ async function loadShareStores() {
 }
 
 async function shareResults() {
-  const selectedValue = $('share-store').value;
+  const select = $('share-store');
   const button = $('share-results');
   const status = $('share-status');
   const linkBox = $('share-link');
-  if (!selectedValue) { setStatus($('share-status'), 'Choose a store first.', true); return; }
-  if (Number.isNaN(Number(selectedValue))) {
+  const storeId = select.value || (select.options.length ? select.options[select.selectedIndex >= 0 ? select.selectedIndex : 0].value : '');
+  if (!storeId) {
     setStatus(status, 'Choose a store first.', true);
     return;
   }
   linkBox.replaceChildren();
   linkBox.hidden = true;
-
   button.disabled = true;
   setStatus(status, 'Creating a share link…');
   try {
@@ -785,11 +784,8 @@ async function shareResults() {
     if (!token) throw new Error('Sign in again to share results.');
     const response = await fetch('/api/v1/me/results/share', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ store_id: Number(selectedValue) }),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ store_id: storeId }),
       cache: 'no-store',
     });
     const data = await response.json().catch(() => ({}));
