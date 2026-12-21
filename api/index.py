@@ -1110,7 +1110,7 @@ def generate_notice_draft(notice_id: str, request: Request):
         "Notice of copyright infringement.",
         f"I am the owner of the copyright in the photographs of the work at: {html.escape(original_url)}",
         f"The following page reproduces these photographs without my authorisation: {html.escape(target_url)}",
-        f"The images are visually matching, with a similarity score of {html.escape(str(score))}% (perceptual hash, 63-bit comparison), captured at {html.escape(capture_time_text)} UTC.",
+        f"The images are visually matching, with a similarity score of {html.escape(str(score))}% (perceptual hash, 64-bit comparison), captured at {html.escape(capture_time_text)} UTC.",
         "I respectfully request that you remove or disable access to the material listed above. I would be grateful for a reply within 7 days.",
         "If the material is not removed within 7 days, I may pursue further options available to me, including a formal complaint through your hosting or platform process.",
         "I make this notice in good faith. The information in it is accurate to the best of my knowledge, and I make the statements above under penalty of perjury.",

@@ -5,7 +5,7 @@ requests==2.32.3
 python-whois==0.9.5
 pillow==10.4.0
 imagehash==4.3.1
-reportlab==4.2.0
+reportlab==4.5.1
 cryptography==51.0.1
 resend==2.51.0
 email-validator==2.4.0
