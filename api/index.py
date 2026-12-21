@@ -968,7 +968,7 @@ def create_result_share(body: ShareRequest, request: Request):
 
 
 @app.get("/api/v1/shared/{token}")
-def shared_results(token: str):
+def shared_results(token: str, request: Request):
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     shares = _sb_request(
         "GET",
@@ -1023,6 +1023,23 @@ def shared_results(token: str):
         for notice in notices
         if notice.get("status") in {"approved", "sent"}
     ]
+    if not safe_notices:
+        message = (
+            "No confirmed results have been published for this link yet. "
+            "Results appear here once they have been reviewed and approved."
+        )
+        return Response(
+            content=f"<!doctype html><html><body><p>{html.escape(message)}</p></body></html>",
+            media_type="text/html",
+            headers={"Cache-Control": "no-store"},
+        )
+    if "text/html" in request.headers.get("accept", "").lower():
+        content = html.escape(json.dumps(safe_notices, ensure_ascii=False))
+        return Response(
+            content=f"<!doctype html><html><body><pre>{content}</pre></body></html>",
+            media_type="text/html",
+            headers={"Cache-Control": "no-store"},
+        )
     return JSONResponse(content=safe_notices, headers={"Cache-Control": "no-store"})
 
 
