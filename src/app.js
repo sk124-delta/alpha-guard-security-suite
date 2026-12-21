@@ -770,7 +770,7 @@ async function shareResults() {
   const button = $('share-results');
   const status = $('share-status');
   const linkBox = $('share-link');
-  const storeId = select.value || (select.options.length ? select.options[select.selectedIndex >= 0 ? select.selectedIndex : 0].value : '');
+  const storeId = select.value;
   if (!storeId) {
     setStatus(status, 'Choose a store first.', true);
     return;
