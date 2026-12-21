@@ -47,7 +47,7 @@ import resend
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import landscape, letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -149,7 +149,18 @@ class SerpApiKeyRequest(BaseModel):
 
 
 class ShareRequest(BaseModel):
-    store_id: int = Field(ge=1)
+    store_id: str
+
+    @field_validator("store_id")
+    @classmethod
+    def validate_store_id(cls, value: str) -> str:
+        if not re.fullmatch(
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            value,
+            re.IGNORECASE,
+        ):
+            raise ValueError("store_id must be a UUID")
+        return value
 
 
 class ResetRequest(BaseModel):
