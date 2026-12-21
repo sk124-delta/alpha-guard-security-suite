@@ -1068,6 +1068,119 @@ def admin_notices(request: Request):
     return rows or []
 
 
+@app.post("/api/v1/admin/notices/{notice_id}/draft")
+def generate_notice_draft(notice_id: str, request: Request):
+    admin = _require_admin(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,target_url,original_url,score,status,evidence_captured_at,created_at,sent_at",
+            "limit": "1",
+        },
+    ) or []
+    if not notices:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = notices[0]
+    if notice.get("sent_at") is not None:
+        raise HTTPException(status_code=409, detail="A sent notice cannot be edited.")
+
+    original_url = notice.get("original_url")
+    target_url = notice.get("target_url")
+    score = notice.get("score")
+    capture_raw = notice.get("evidence_captured_at") or notice.get("created_at")
+    if not isinstance(original_url, str) or not original_url or not isinstance(target_url, str) or not target_url or score is None:
+        raise HTTPException(status_code=409, detail="Notice data is incomplete.")
+    if not isinstance(capture_raw, str) or not capture_raw:
+        raise HTTPException(status_code=409, detail="Notice capture time is unavailable.")
+    try:
+        capture_time = datetime.fromisoformat(
+            capture_raw[:-1] + "+00:00" if capture_raw.endswith("Z") else capture_raw
+        )
+        if capture_time.tzinfo is None:
+            capture_time = capture_time.replace(tzinfo=timezone.utc)
+        capture_time_text = capture_time.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Notice capture time is invalid.") from None
+
+    body_text = "\n\n".join([
+        "Notice of copyright infringement.",
+        f"I am the owner of the copyright in the photographs of the work at: {html.escape(original_url)}",
+        f"The following page reproduces these photographs without my authorisation: {html.escape(target_url)}",
+        f"The images are visually matching, with a similarity score of {html.escape(str(score))}% (perceptual hash, 63-bit comparison), captured at {html.escape(capture_time_text)} UTC.",
+        "I respectfully request that you remove or disable access to the material listed above. I would be grateful for a reply within 7 days.",
+        "If the material is not removed within 7 days, I may pursue further options available to me, including a formal complaint through your hosting or platform process.",
+        "I make this notice in good faith. The information in it is accurate to the best of my knowledge, and I make the statements above under penalty of perjury.",
+        "Signed: [rights holder full name]\nTitle: [title]\nContact: [email]",
+    ])
+    body_hash = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+    update = {
+        "body_text": body_text,
+        "body_hash": body_hash,
+        "body_edited_at": datetime.now(timezone.utc).isoformat(),
+    }
+    update_params = {"id": f"eq.{notice_id}", "sent_at": "is.null"}
+    if notice.get("status") == "ready":
+        update["status"] = "draft"
+    update_params["status"] = f"eq.{notice.get('status')}"
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params=update_params,
+        json=update,
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="The notice could not be updated.")
+    _audit(admin["email"], "draft:generated", notice_id)
+    return {"status": "draft", "body_hash": body_hash}
+
+
+@app.patch("/api/v1/admin/notices/{notice_id}/body")
+def edit_notice_body(notice_id: str, body: dict, request: Request):
+    admin = _require_admin(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    body_text = body.get("body_text")
+    if not isinstance(body_text, str) or not body_text.strip() or len(body_text) > 8000:
+        raise HTTPException(status_code=422, detail="body_text must contain 1 to 8000 characters.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={"id": f"eq.{notice_id}", "select": "id,sent_at", "limit": "1"},
+    ) or []
+    if not notices:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    if notices[0].get("sent_at") is not None:
+        raise HTTPException(status_code=409, detail="A sent notice cannot be edited.")
+
+    body_hash = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params={"id": f"eq.{notice_id}", "sent_at": "is.null"},
+        json={
+            "body_text": body_text,
+            "body_hash": body_hash,
+            "body_edited_at": datetime.now(timezone.utc).isoformat(),
+            "client_authorized_at": None,
+            "client_authorized_by": None,
+            "admin_approved_at": None,
+            "admin_approved_by": None,
+            "authorized_body_hash": None,
+        },
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="The notice could not be updated.")
+    _audit(admin["email"], "draft:edited", notice_id)
+    return {"status": "edited", "body_hash": body_hash}
+
+
 # ---------- automated scan (Vercel Cron, daily). It only queues matches for review.
 
 def _product_image_urls(store_url: str) -> list[str]:
