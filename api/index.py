@@ -931,6 +931,63 @@ def approve_my_notice(notice_id: str, request: Request):
     return {"status": "approved_by_client"}
 
 
+@app.post("/api/v1/me/notices/{notice_id}/authorize")
+def authorize_my_notice(notice_id: str, request: Request):
+    user = _require_signed_in_user(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,store_id,body_text,body_hash,sent_at",
+            "limit": "1",
+        },
+    ) or []
+    if not notices:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = notices[0]
+
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "id": f"eq.{notice.get('store_id')}",
+            "select": "id,user_id",
+            "limit": "1",
+        },
+    ) or []
+    if not stores or stores[0].get("user_id") != user["id"]:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    if notice.get("sent_at") is not None:
+        raise HTTPException(status_code=409, detail="A sent notice cannot be authorized.")
+    if not isinstance(notice.get("body_text"), str) or not notice["body_text"].strip():
+        raise HTTPException(status_code=409, detail="The notice draft must be reviewed before authorization.")
+
+    body_hash = notice.get("body_hash")
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "client_authorized_at": "is.null",
+            "sent_at": "is.null",
+        },
+        json={
+            "client_authorized_at": datetime.now(timezone.utc).isoformat(),
+            "client_authorized_by": user["id"],
+            "authorized_body_hash": body_hash,
+        },
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="This notice has already been authorized or sent.")
+    _audit(user["id"], "client:authorized", notice_id)
+    return {"status": "authorized", "body_hash": body_hash}
+
+
 @app.post("/api/v1/me/results/share")
 def create_result_share(body: ShareRequest, request: Request):
     user = _require_signed_in_user(request)
@@ -1753,18 +1810,22 @@ def send_notice(notice_id: str, request: Request):
         "/rest/v1/notice_reviews",
         params={
             "id": f"eq.{notice_id}",
-            "select": "client_approved_at,approval_version",
+            "select": "admin_approved_at,client_authorized_at,authorized_body_hash,body_hash,sent_at",
             "limit": "1",
         },
     ) or []
+    if not notices:
+        raise HTTPException(status_code=409, detail="This notice is not authorized for sending.")
+    notice = notices[0]
     if (
-        not notices
-        or not notices[0].get("client_approved_at")
-        or notices[0].get("approval_version") != NOTICE_TEXT_VERSION
+        not notice.get("admin_approved_at")
+        or not notice.get("client_authorized_at")
+        or notice.get("authorized_body_hash") != notice.get("body_hash")
+        or notice.get("sent_at") is not None
     ):
         raise HTTPException(
             status_code=409,
-            detail="The client must approve this notice before it can be sent.",
+            detail="The notice must be approved and authorized for its current draft before it can be sent.",
         )
     if not RESEND_API_KEY or not LEGAL_SENDER:
         raise HTTPException(status_code=503, detail="Email sending is not configured.")
@@ -1776,8 +1837,11 @@ def send_notice(notice_id: str, request: Request):
         params={
             "id": f"eq.{notice_id}",
             "status": "eq.approved",
-            "client_approved_at": "not.is.null",
-            "approval_version": f"eq.{NOTICE_TEXT_VERSION}",
+            "admin_approved_at": "not.is.null",
+            "client_authorized_at": "not.is.null",
+            "body_hash": f"eq.{notice.get('body_hash')}",
+            "authorized_body_hash": f"eq.{notice.get('body_hash')}",
+            "sent_at": "is.null",
         },
         json={"status": "sending"},
         prefer="return=representation",
