@@ -967,6 +967,13 @@ def authorize_my_notice(notice_id: str, request: Request):
         raise HTTPException(status_code=409, detail="The notice draft must be reviewed before authorization.")
 
     body_hash = notice.get("body_hash")
+    if not isinstance(body_hash, str) or not body_hash or body_hash != hashlib.sha256(
+        notice["body_text"].encode("utf-8")
+    ).hexdigest():
+        raise HTTPException(
+            status_code=409,
+            detail="The notice text has changed since it was prepared. Prepare the notice again before authorizing.",
+        )
     updated = _sb_request(
         "PATCH",
         "/rest/v1/notice_reviews",
