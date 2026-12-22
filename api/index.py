@@ -1725,6 +1725,76 @@ def set_contact(notice_id: str, body: ContactRequest, request: Request):
     return {"status": "ready"}
 
 
+@app.post("/api/v1/admin/notices/{notice_id}/decide")
+def decide_notice(notice_id: str, body: dict, request: Request):
+    admin = _require_admin(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    decision = body.get("decision")
+    if decision not in ("approved", "rejected"):
+        raise HTTPException(status_code=422, detail="Decision must be approved or rejected.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,sent_at,client_authorized_at,authorized_body_hash,body_hash",
+            "limit": "1",
+        },
+    ) or []
+    if not notices:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = notices[0]
+    if notice.get("sent_at") is not None:
+        raise HTTPException(status_code=409, detail="A sent notice cannot be decided.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    actor = admin["email"]
+    if decision == "approved":
+        if (
+            not notice.get("client_authorized_at")
+            or notice.get("authorized_body_hash") != notice.get("body_hash")
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The owner must authorize this exact text first.",
+            )
+        update = {
+            "status": "approved",
+            "admin_approved_at": now,
+            "admin_approved_by": actor,
+        }
+        update_params = {
+            "id": f"eq.{notice_id}",
+            "sent_at": "is.null",
+            "client_authorized_at": "not.is.null",
+            "authorized_body_hash": f"eq.{notice.get('body_hash')}",
+            "body_hash": f"eq.{notice.get('body_hash')}",
+        }
+        action = "notice:approved"
+    else:
+        update = {
+            "status": "rejected",
+            "decided_at": now,
+            "decided_by": actor,
+        }
+        update_params = {"id": f"eq.{notice_id}", "sent_at": "is.null"}
+        action = "notice:rejected"
+
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params=update_params,
+        json=update,
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="The notice could not be decided.")
+    _audit(actor, action, notice_id)
+    return {"status": decision}
+
+
 # ---------- manual drafting (saves to the review queue; never sends)
 
 @app.post("/api/v1/scan/execute-takedown")
