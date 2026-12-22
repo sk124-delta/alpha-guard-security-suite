@@ -487,6 +487,17 @@ function formatResultTime(value) {
   return Number.isNaN(date.getTime()) ? 'Unknown time' : date.toLocaleString();
 }
 
+function resultUrlLink(value) {
+  const label = typeof value === 'string' && value ? value : '—';
+  try {
+    const url = new URL(label);
+    if (!['http:', 'https:'].includes(url.protocol)) return document.createTextNode(label);
+    return el('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer' }, label);
+  } catch {
+    return document.createTextNode(label);
+  }
+}
+
 function approvalQueueElements() {
   let section = $('pending-approval-section');
   if (!section) {
@@ -592,10 +603,16 @@ async function loadResults() {
 
     data.forEach((result) => {
       const item = el('li');
+      const target = el('p');
+      target.append('Target: ', resultUrlLink(result.target_url));
+      const original = el('p');
+      original.append('Original: ', resultUrlLink(result.original_url));
       item.append(
-        el('p', {}, `Target: ${result.target_url || '—'}`),
-        el('p', {}, `Original: ${result.original_url || '—'}`),
-        el('p', {}, result.score == null ? `Status: ${result.status}` : `Score: ${Number(result.score).toFixed(1)}% · Status: ${result.status}`),
+        target,
+        original,
+        el('p', {}, result.score == null ? 'Similarity unavailable' : `Similarity: ${Number(result.score).toFixed(1)}%`),
+        el('p', {}, `Status: ${result.status || 'unknown'}`),
+        el('p', {}, 'Possible copies are reviewed before any notice is prepared.'),
         el('p', {}, result.sent_at ? `Sent: ${formatResultTime(result.sent_at)}` : 'Not sent')
       );
       if (Array.isArray(result.history) && result.history.length) {

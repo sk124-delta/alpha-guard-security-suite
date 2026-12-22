@@ -777,6 +777,21 @@ def store_serpapi_key_status(store_id: str, request: Request):
     return {"source": source, "last4": None}
 
 
+def _all_notice_rows(params: dict) -> list:
+    rows = []
+    offset = 0
+    while True:
+        page = _sb_request(
+            "GET",
+            "/rest/v1/notice_reviews",
+            params={**params, "limit": "1000", "offset": str(offset)},
+        ) or []
+        rows.extend(page)
+        if len(page) < 1000:
+            return rows
+        offset += len(page)
+
+
 @app.get("/api/v1/me/results")
 def my_results(request: Request):
     user = _require_signed_in_user(request)
@@ -789,17 +804,12 @@ def my_results(request: Request):
     if not store_ids:
         return []
 
-    notices = _sb_request(
-        "GET",
-        "/rest/v1/notice_reviews",
-        params={
-            "store_id": f"in.({','.join(store_ids)})",
-            "status": "in.(approved,sending,sent,send_failed)",
-            "select": "id,store_id,target_url,original_url,score,status,sent_at",
-            "order": "created_at.desc",
-            "limit": "1000",
-        },
-    ) or []
+    notices = _all_notice_rows({
+        "store_id": f"in.({','.join(store_ids)})",
+        "status": "in.(ready,draft,client_authorized,approved,rejected,sending,sent,send_failed,needs_contact)",
+        "select": "id,store_id,target_url,original_url,score,status,created_at,sent_at,body_text",
+        "order": "created_at.desc,id.desc",
+    })
     if not notices:
         return []
 
@@ -839,15 +849,17 @@ def my_results(request: Request):
 
     return [
         {
+            "id": notice.get("id"),
             "target_url": notice.get("target_url"),
             "original_url": notice.get("original_url"),
             "score": notice.get("score"),
             "status": notice.get("status"),
+            "created_at": notice.get("created_at"),
             "sent_at": notice.get("sent_at"),
+            "has_body": bool(notice.get("body_text")),
             "history": audit_by_notice.get(str(notice.get("id")), []),
         }
         for notice in notices
-        if notice.get("status") in {"approved", "sending", "sent", "send_failed"}
     ]
 
 
@@ -1032,7 +1044,7 @@ def create_result_share(body: ShareRequest, request: Request):
 
 
 @app.get("/api/v1/shared/{token}")
-def shared_results(token: str, request: Request):
+def shared_results(token: str):
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     shares = _sb_request(
         "GET",
@@ -1065,46 +1077,42 @@ def shared_results(token: str, request: Request):
     if share.get("store_id") is None:
         raise HTTPException(status_code=404, detail="Share link not found.")
 
-    notices = _sb_request(
-        "GET",
-        "/rest/v1/notice_reviews",
-        params={
-            "store_id": f"eq.{share['store_id']}",
-            "status": "in.(approved,sent)",
-            "select": "target_url,original_url,score,status,sent_at",
-            "order": "created_at.desc",
-            "limit": "1000",
-        },
-    ) or []
-    safe_notices = [
-        {
+    notices = _all_notice_rows({
+        "store_id": f"eq.{share['store_id']}",
+        "status": "in.(ready,draft,client_authorized,approved,rejected,sending,sent,send_failed,needs_contact)",
+        "select": "id,target_url,original_url,score,status,created_at,sent_at,body_text,recheck_status",
+        "order": "created_at.desc,id.desc",
+    })
+    copy_statuses = {
+        "ready", "draft", "client_authorized", "approved", "rejected",
+        "sending", "sent", "send_failed", "needs_contact",
+    }
+    copies = []
+    sent = []
+    for notice in notices:
+        if notice.get("status") not in copy_statuses:
+            continue
+        copies.append({
+            "id": notice.get("id"),
             "target_url": notice.get("target_url"),
             "original_url": notice.get("original_url"),
             "score": notice.get("score"),
             "status": notice.get("status"),
+            "created_at": notice.get("created_at"),
             "sent_at": notice.get("sent_at"),
-        }
-        for notice in notices
-        if notice.get("status") in {"approved", "sent"}
-    ]
-    if not safe_notices:
-        message = (
-            "No confirmed results have been published for this link yet. "
-            "Results appear here once they have been reviewed and approved."
-        )
-        return Response(
-            content=f"<!doctype html><html><body><p>{html.escape(message)}</p></body></html>",
-            media_type="text/html",
-            headers={"Cache-Control": "no-store"},
-        )
-    if "text/html" in request.headers.get("accept", "").lower():
-        content = html.escape(json.dumps(safe_notices, ensure_ascii=False))
-        return Response(
-            content=f"<!doctype html><html><body><pre>{content}</pre></body></html>",
-            media_type="text/html",
-            headers={"Cache-Control": "no-store"},
-        )
-    return JSONResponse(content=safe_notices, headers={"Cache-Control": "no-store"})
+            "has_body": bool(notice.get("body_text")),
+        })
+        if notice.get("status") == "sent":
+            sent.append({
+                "id": notice.get("id"),
+                "target_url": notice.get("target_url"),
+                "original_url": notice.get("original_url"),
+                "score": notice.get("score"),
+                "status": "sent",
+                "sent_at": notice.get("sent_at"),
+                "recheck_status": notice.get("recheck_status"),
+            })
+    return JSONResponse(content={"copies": copies, "sent": sent}, headers={"Cache-Control": "no-store"})
 
 
 def _set_notice_status(notice_id: str, status: str, extra: dict | None = None) -> None:
