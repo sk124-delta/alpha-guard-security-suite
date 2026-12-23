@@ -368,24 +368,22 @@ async function saveContact(id, email) {
 
 async function decideNotice(id, decision) {
   const status = $('notice-status');
-  // Only a notice still waiting for review can be decided, so a double click can't change it twice.
-  const { data, error } = await supabase
-    .from('notice_reviews')
-    .update({ status: decision, decided_by: adminEmail, decided_at: new Date().toISOString() })
-    .eq('id', id)
-    .eq('status', 'ready')
-    .select('id');
-  if (error) {
-    setStatus(status, `Could not record the decision: ${error.message}`, true);
+  try {
+    const session = await getCurrentSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Sign in again to decide this notice.');
+    const response = await fetch(`/api/v1/admin/notices/${encodeURIComponent(id)}/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ decision }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Could not record the decision (HTTP ${response.status}).`);
+    setStatus(status, `Notice ${data.status || decision}.`);
+  } catch (err) {
+    setStatus(status, err.message || 'Could not record the decision.', true);
     return;
   }
-  if (!data || !data.length) {
-    setStatus(status, 'This notice was already decided. Refreshing.', true);
-    await loadNotices();
-    return;
-  }
-  await audit(`notice:${decision}`, id);
-  setStatus(status, `Notice ${decision}.`);
   await loadNotices();
 }
 

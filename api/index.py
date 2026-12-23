@@ -777,6 +777,21 @@ def store_serpapi_key_status(store_id: str, request: Request):
     return {"source": source, "last4": None}
 
 
+def _all_notice_rows(params: dict) -> list:
+    rows = []
+    offset = 0
+    while True:
+        page = _sb_request(
+            "GET",
+            "/rest/v1/notice_reviews",
+            params={**params, "limit": "1000", "offset": str(offset)},
+        ) or []
+        rows.extend(page)
+        if len(page) < 1000:
+            return rows
+        offset += len(page)
+
+
 @app.get("/api/v1/me/results")
 def my_results(request: Request):
     user = _require_signed_in_user(request)
@@ -789,17 +804,12 @@ def my_results(request: Request):
     if not store_ids:
         return []
 
-    notices = _sb_request(
-        "GET",
-        "/rest/v1/notice_reviews",
-        params={
-            "store_id": f"in.({','.join(store_ids)})",
-            "status": "in.(approved,sending,sent,send_failed)",
-            "select": "id,store_id,target_url,original_url,score,status,sent_at",
-            "order": "created_at.desc",
-            "limit": "1000",
-        },
-    ) or []
+    notices = _all_notice_rows({
+        "store_id": f"in.({','.join(store_ids)})",
+        "status": "in.(ready,draft,client_authorized,approved,rejected,sending,sent,send_failed,needs_contact)",
+        "select": "id,store_id,target_url,original_url,score,status,created_at,sent_at,body_text",
+        "order": "created_at.desc,id.desc",
+    })
     if not notices:
         return []
 
@@ -839,15 +849,17 @@ def my_results(request: Request):
 
     return [
         {
+            "id": notice.get("id"),
             "target_url": notice.get("target_url"),
             "original_url": notice.get("original_url"),
             "score": notice.get("score"),
             "status": notice.get("status"),
+            "created_at": notice.get("created_at"),
             "sent_at": notice.get("sent_at"),
+            "has_body": bool(notice.get("body_text")),
             "history": audit_by_notice.get(str(notice.get("id")), []),
         }
         for notice in notices
-        if notice.get("status") in {"approved", "sending", "sent", "send_failed"}
     ]
 
 
@@ -931,6 +943,70 @@ def approve_my_notice(notice_id: str, request: Request):
     return {"status": "approved_by_client"}
 
 
+@app.post("/api/v1/me/notices/{notice_id}/authorize")
+def authorize_my_notice(notice_id: str, request: Request):
+    user = _require_signed_in_user(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,store_id,body_text,body_hash,sent_at",
+            "limit": "1",
+        },
+    ) or []
+    if not notices:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = notices[0]
+
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "id": f"eq.{notice.get('store_id')}",
+            "select": "id,user_id",
+            "limit": "1",
+        },
+    ) or []
+    if not stores or stores[0].get("user_id") != user["id"]:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    if notice.get("sent_at") is not None:
+        raise HTTPException(status_code=409, detail="A sent notice cannot be authorized.")
+    if not isinstance(notice.get("body_text"), str) or not notice["body_text"].strip():
+        raise HTTPException(status_code=409, detail="The notice draft must be reviewed before authorization.")
+
+    body_hash = notice.get("body_hash")
+    if not isinstance(body_hash, str) or not body_hash or body_hash != hashlib.sha256(
+        notice["body_text"].encode("utf-8")
+    ).hexdigest():
+        raise HTTPException(
+            status_code=409,
+            detail="The notice text has changed since it was prepared. Prepare the notice again before authorizing.",
+        )
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "client_authorized_at": "is.null",
+            "sent_at": "is.null",
+        },
+        json={
+            "client_authorized_at": datetime.now(timezone.utc).isoformat(),
+            "client_authorized_by": user["id"],
+            "authorized_body_hash": body_hash,
+        },
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="This notice has already been authorized or sent.")
+    _audit(user["id"], "client:authorized", notice_id)
+    return {"status": "authorized", "body_hash": body_hash}
+
+
 @app.post("/api/v1/me/results/share")
 def create_result_share(body: ShareRequest, request: Request):
     user = _require_signed_in_user(request)
@@ -968,7 +1044,7 @@ def create_result_share(body: ShareRequest, request: Request):
 
 
 @app.get("/api/v1/shared/{token}")
-def shared_results(token: str, request: Request):
+def shared_results(token: str):
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     shares = _sb_request(
         "GET",
@@ -1001,46 +1077,42 @@ def shared_results(token: str, request: Request):
     if share.get("store_id") is None:
         raise HTTPException(status_code=404, detail="Share link not found.")
 
-    notices = _sb_request(
-        "GET",
-        "/rest/v1/notice_reviews",
-        params={
-            "store_id": f"eq.{share['store_id']}",
-            "status": "in.(approved,sent)",
-            "select": "target_url,original_url,score,status,sent_at",
-            "order": "created_at.desc",
-            "limit": "1000",
-        },
-    ) or []
-    safe_notices = [
-        {
+    notices = _all_notice_rows({
+        "store_id": f"eq.{share['store_id']}",
+        "status": "in.(ready,draft,client_authorized,approved,rejected,sending,sent,send_failed,needs_contact)",
+        "select": "id,target_url,original_url,score,status,created_at,sent_at,body_text,recheck_status",
+        "order": "created_at.desc,id.desc",
+    })
+    copy_statuses = {
+        "ready", "draft", "client_authorized", "approved", "rejected",
+        "sending", "sent", "send_failed", "needs_contact",
+    }
+    copies = []
+    sent = []
+    for notice in notices:
+        if notice.get("status") not in copy_statuses:
+            continue
+        copies.append({
+            "id": notice.get("id"),
             "target_url": notice.get("target_url"),
             "original_url": notice.get("original_url"),
             "score": notice.get("score"),
             "status": notice.get("status"),
+            "created_at": notice.get("created_at"),
             "sent_at": notice.get("sent_at"),
-        }
-        for notice in notices
-        if notice.get("status") in {"approved", "sent"}
-    ]
-    if not safe_notices:
-        message = (
-            "No confirmed results have been published for this link yet. "
-            "Results appear here once they have been reviewed and approved."
-        )
-        return Response(
-            content=f"<!doctype html><html><body><p>{html.escape(message)}</p></body></html>",
-            media_type="text/html",
-            headers={"Cache-Control": "no-store"},
-        )
-    if "text/html" in request.headers.get("accept", "").lower():
-        content = html.escape(json.dumps(safe_notices, ensure_ascii=False))
-        return Response(
-            content=f"<!doctype html><html><body><pre>{content}</pre></body></html>",
-            media_type="text/html",
-            headers={"Cache-Control": "no-store"},
-        )
-    return JSONResponse(content=safe_notices, headers={"Cache-Control": "no-store"})
+            "has_body": bool(notice.get("body_text")),
+        })
+        if notice.get("status") == "sent":
+            sent.append({
+                "id": notice.get("id"),
+                "target_url": notice.get("target_url"),
+                "original_url": notice.get("original_url"),
+                "score": notice.get("score"),
+                "status": "sent",
+                "sent_at": notice.get("sent_at"),
+                "recheck_status": notice.get("recheck_status"),
+            })
+    return JSONResponse(content={"copies": copies, "sent": sent}, headers={"Cache-Control": "no-store"})
 
 
 def _set_notice_status(notice_id: str, status: str, extra: dict | None = None) -> None:
@@ -1668,6 +1740,76 @@ def set_contact(notice_id: str, body: ContactRequest, request: Request):
     return {"status": "ready"}
 
 
+@app.post("/api/v1/admin/notices/{notice_id}/decide")
+def decide_notice(notice_id: str, body: dict, request: Request):
+    admin = _require_admin(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    decision = body.get("decision")
+    if decision not in ("approved", "rejected"):
+        raise HTTPException(status_code=422, detail="Decision must be approved or rejected.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,sent_at,client_authorized_at,authorized_body_hash,body_hash",
+            "limit": "1",
+        },
+    ) or []
+    if not notices:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = notices[0]
+    if notice.get("sent_at") is not None:
+        raise HTTPException(status_code=409, detail="A sent notice cannot be decided.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    actor = admin["email"]
+    if decision == "approved":
+        if (
+            not notice.get("client_authorized_at")
+            or notice.get("authorized_body_hash") != notice.get("body_hash")
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The owner must authorize this exact text first.",
+            )
+        update = {
+            "status": "approved",
+            "admin_approved_at": now,
+            "admin_approved_by": actor,
+        }
+        update_params = {
+            "id": f"eq.{notice_id}",
+            "sent_at": "is.null",
+            "client_authorized_at": "not.is.null",
+            "authorized_body_hash": f"eq.{notice.get('body_hash')}",
+            "body_hash": f"eq.{notice.get('body_hash')}",
+        }
+        action = "notice:approved"
+    else:
+        update = {
+            "status": "rejected",
+            "decided_at": now,
+            "decided_by": actor,
+        }
+        update_params = {"id": f"eq.{notice_id}", "sent_at": "is.null"}
+        action = "notice:rejected"
+
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params=update_params,
+        json=update,
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="The notice could not be decided.")
+    _audit(actor, action, notice_id)
+    return {"status": decision}
+
+
 # ---------- manual drafting (saves to the review queue; never sends)
 
 @app.post("/api/v1/scan/execute-takedown")
@@ -1753,18 +1895,22 @@ def send_notice(notice_id: str, request: Request):
         "/rest/v1/notice_reviews",
         params={
             "id": f"eq.{notice_id}",
-            "select": "client_approved_at,approval_version",
+            "select": "admin_approved_at,client_authorized_at,authorized_body_hash,body_hash,sent_at",
             "limit": "1",
         },
     ) or []
+    if not notices:
+        raise HTTPException(status_code=409, detail="This notice is not authorized for sending.")
+    notice = notices[0]
     if (
-        not notices
-        or not notices[0].get("client_approved_at")
-        or notices[0].get("approval_version") != NOTICE_TEXT_VERSION
+        not notice.get("admin_approved_at")
+        or not notice.get("client_authorized_at")
+        or notice.get("authorized_body_hash") != notice.get("body_hash")
+        or notice.get("sent_at") is not None
     ):
         raise HTTPException(
             status_code=409,
-            detail="The client must approve this notice before it can be sent.",
+            detail="The notice must be approved and authorized for its current draft before it can be sent.",
         )
     if not RESEND_API_KEY or not LEGAL_SENDER:
         raise HTTPException(status_code=503, detail="Email sending is not configured.")
@@ -1776,8 +1922,11 @@ def send_notice(notice_id: str, request: Request):
         params={
             "id": f"eq.{notice_id}",
             "status": "eq.approved",
-            "client_approved_at": "not.is.null",
-            "approval_version": f"eq.{NOTICE_TEXT_VERSION}",
+            "admin_approved_at": "not.is.null",
+            "client_authorized_at": "not.is.null",
+            "body_hash": f"eq.{notice.get('body_hash')}",
+            "authorized_body_hash": f"eq.{notice.get('body_hash')}",
+            "sent_at": "is.null",
         },
         json={"status": "sending"},
         prefer="return=representation",
