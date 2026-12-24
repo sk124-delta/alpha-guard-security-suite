@@ -104,6 +104,7 @@ RESET_PAGE_URL = os.environ.get(
 ).strip()
 CRON_SECRET = os.environ.get("CRON_SECRET", "").strip()
 SERPAPI_KEY = os.environ.get("SERPAPI_KEY", "").strip()
+NOTICE_SENDING_ENABLED = os.environ.get("NOTICE_SENDING_ENABLED", "").strip() == "true"
 
 ADMIN_ROLES = {"admin", "legal"}
 MAX_BODY_BYTES = 4_000_000
@@ -199,6 +200,17 @@ class NoticeBodyRequest(BaseModel):
     body_text: str = Field(min_length=1, max_length=8000)
 
 
+class LawyerReviewRequest(BaseModel):
+    status: Literal["approved", "changes_requested"]
+    reviewer_name: str = Field(min_length=1, max_length=120)
+    template_hash: str = Field(min_length=64, max_length=64)
+
+
+class ManualSendRequest(BaseModel):
+    recipient_domain: str = Field(min_length=1, max_length=253)
+    note: str = Field(default="", max_length=500)
+
+
 class TakedownRequest(BaseModel):
     store_id: int = Field(ge=1)
     host_abuse_email: EmailStr
@@ -278,6 +290,7 @@ def _partner_domains_for_store(store_id: str) -> set[str]:
         "/rest/v1/authorized_partners",
         params={
             "store_id": f"eq.{store_id}",
+            "deleted_at": "is.null",
             "select": "partner_website",
             "limit": "1000",
         },
@@ -805,6 +818,7 @@ def my_partners(request: Request):
         "/rest/v1/authorized_partners",
         params={
             "user_id": f"eq.{user['id']}",
+            "deleted_at": "is.null",
             "select": "id,partner_name,partner_website,relationship,verified,created_at",
             "order": "created_at.desc",
             "limit": "1000",
@@ -846,6 +860,7 @@ def add_my_partner(body: PartnerRequest, request: Request):
         params={
             "store_id": f"eq.{body.store_id}",
             "user_id": f"eq.{user['id']}",
+            "deleted_at": "is.null",
             "select": "partner_website",
             "limit": "21",
         },
@@ -890,9 +905,14 @@ def delete_my_partner(partner_id: str, request: Request):
     if not UUID_PATTERN.fullmatch(partner_id):
         raise HTTPException(status_code=404, detail="Partner not found.")
     deleted = _sb_request(
-        "DELETE",
+        "PATCH",
         "/rest/v1/authorized_partners",
-        params={"id": f"eq.{partner_id}", "user_id": f"eq.{user['id']}"},
+        params={
+            "id": f"eq.{partner_id}",
+            "user_id": f"eq.{user['id']}",
+            "deleted_at": "is.null",
+        },
+        json={"deleted_at": datetime.now(timezone.utc).isoformat()},
         prefer="return=representation",
     )
     if not deleted:
@@ -1111,7 +1131,8 @@ def my_results(request: Request):
         "status": "in.(ready,draft,client_authorized,approved,rejected,sending,sent,send_failed,needs_contact)",
         "select": (
             "id,store_id,target_url,original_url,score,status,created_at,sent_at,body_text,"
-            "body_hash,client_authorized_at,admin_approved_at,recheck_status,recheck_at"
+            "body_hash,client_authorized_at,admin_approved_at,recheck_status,recheck_at,"
+            "lawyer_review_status,lawyer_review_name,manual_sent_at"
         ),
         "order": "created_at.desc,id.desc",
     })
@@ -1168,6 +1189,9 @@ def my_results(request: Request):
             "admin_approved_at": notice.get("admin_approved_at"),
             "recheck_status": notice.get("recheck_status"),
             "recheck_at": notice.get("recheck_at"),
+            "lawyer_review_status": notice.get("lawyer_review_status"),
+            "lawyer_review_name": notice.get("lawyer_review_name"),
+            "manual_sent_at": notice.get("manual_sent_at"),
             "history": audit_by_notice.get(str(notice.get("id")), []),
         }
         for notice in notices
@@ -1265,7 +1289,7 @@ def authorize_my_notice(notice_id: str, request: Request):
         "/rest/v1/notice_reviews",
         params={
             "id": f"eq.{notice_id}",
-            "select": "id,store_id,body_text,body_hash,sent_at",
+            "select": "id,store_id,body_text,body_hash,sent_at,client_authorized_at,authorized_body_hash",
             "limit": "1",
         },
     ) or []
@@ -1297,6 +1321,13 @@ def authorize_my_notice(notice_id: str, request: Request):
             status_code=409,
             detail="The notice text has changed since it was prepared. Prepare the notice again before authorizing.",
         )
+    if notice.get("client_authorized_at") is not None:
+        if notice.get("authorized_body_hash") != body_hash:
+            raise HTTPException(
+                status_code=409,
+                detail="The notice text has changed since it was prepared. Prepare the notice again before authorizing.",
+            )
+        return {"status": "authorized", "body_hash": body_hash}
     updated = _sb_request(
         "PATCH",
         "/rest/v1/notice_reviews",
@@ -1445,7 +1476,9 @@ def admin_notices(request: Request):
         params={
             "select": (
                 "id,target_url,original_url,score,status,decided_by,created_at,sent_at,"
-                "client_authorized_at,admin_approved_at,body_hash,authorized_body_hash,partner_match"
+                "client_authorized_at,admin_approved_at,body_hash,authorized_body_hash,partner_match,"
+                "lawyer_review_status,lawyer_review_name,lawyer_reviewed_at,"
+                "lawyer_approved_template_hash,manual_sent_at"
             ),
             "order": "created_at.desc",
             "limit": "100",
@@ -1479,6 +1512,20 @@ def admin_support_messages(request: Request):
     ]
 
 
+@app.get("/api/v1/admin/messages")
+def admin_messages(request: Request):
+    _require_admin(request)
+    return _sb_request(
+        "GET",
+        "/rest/v1/support_messages",
+        params={
+            "select": "created_at,topic,sender_email,store_url,message",
+            "order": "created_at.desc",
+            "limit": "50",
+        },
+    ) or []
+
+
 def build_notice_body(notice: dict, rights_holder: str) -> str:
     _ = rights_holder
     return "\n\n".join([
@@ -1504,6 +1551,10 @@ def _fixed_signature_lines_unchanged(stored_body: str, new_body: str) -> bool:
     return new_signature_lines == stored_lines and tuple(
         line.split(":", 1)[0] + ":" for line in new_signature_lines
     ) == labels
+
+
+def _sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 @app.post("/api/v1/me/notices/{notice_id}/draft")
@@ -1573,6 +1624,8 @@ def generate_my_notice_draft(notice_id: str, request: Request):
         "body_hash": body_hash,
         "body_edited_at": datetime.now(timezone.utc).isoformat(),
         "authorized_body_hash": None,
+        "lawyer_review_status": "pending",
+        "lawyer_approved_template_hash": None,
         "admin_approved_at": None,
         "admin_approved_by": None,
     }
@@ -1652,6 +1705,8 @@ def edit_my_notice_body(notice_id: str, body: NoticeBodyRequest, request: Reques
             "authorized_body_hash": None,
             "admin_approved_at": None,
             "admin_approved_by": None,
+            "lawyer_review_status": "pending",
+            "lawyer_approved_template_hash": None,
         },
         prefer="return=representation",
     )
@@ -1717,6 +1772,8 @@ def generate_notice_draft(notice_id: str, request: Request):
         "body_hash": body_hash,
         "body_edited_at": datetime.now(timezone.utc).isoformat(),
         "authorized_body_hash": None,
+        "lawyer_review_status": "pending",
+        "lawyer_approved_template_hash": None,
     }
     update_params = {"id": f"eq.{notice_id}", "sent_at": "is.null"}
     if notice.get("status") == "ready":
@@ -1780,6 +1837,8 @@ def edit_notice_body(notice_id: str, body: dict, request: Request):
             "admin_approved_at": None,
             "admin_approved_by": None,
             "authorized_body_hash": None,
+            "lawyer_review_status": "pending",
+            "lawyer_approved_template_hash": None,
         },
         prefer="return=representation",
     )
@@ -2284,6 +2343,9 @@ def _owner_notice_report_pdf(notice: dict, history: list[dict], recipient_domain
         f"<b>Body hash:</b> {html.escape(str(notice.get('body_hash') or '—'))}",
         f"<b>Authorized body hash:</b> {html.escape(str(notice.get('authorized_body_hash') or '—'))}",
         "<b>Method:</b> Perceptual hash, 64-bit comparison",
+        f"<b>Lawyer review status:</b> {html.escape(str(notice.get('lawyer_review_status') or '—'))}",
+        f"<b>Reviewer name:</b> {html.escape(str(notice.get('lawyer_review_name') or '—'))}",
+        f"<b>Manual sent date:</b> {html.escape(str(notice.get('manual_sent_at') or '—'))}",
         f"<b>Sent date:</b> {html.escape(str(notice.get('sent_at') or '—'))}",
         f"<b>Recipient domain:</b> {html.escape(recipient_domain)}",
         f"<b>Recheck status:</b> {html.escape(str(notice.get('recheck_status') or '—'))}",
@@ -2366,7 +2428,8 @@ def my_notice_report_pdf(notice_id: str, request: Request):
             "id": f"eq.{notice_id}",
             "select": (
                 "id,store_id,target_url,original_url,score,status,body_hash,authorized_body_hash,"
-                "body_text,sent_at,recipient,recheck_status,recheck_at"
+                "body_text,sent_at,sent_to_domain,manual_sent_at,recipient,recheck_status,recheck_at,"
+                "lawyer_review_status,lawyer_review_name"
             ),
             "limit": "1",
         },
@@ -2390,10 +2453,13 @@ def my_notice_report_pdf(notice_id: str, request: Request):
         raise HTTPException(status_code=409, detail="Notice reports are available after approval.")
     if not isinstance(notice.get("body_text"), str) or not notice["body_text"].strip():
         raise HTTPException(status_code=409, detail="The notice body is unavailable.")
-    recipient = notice.get("recipient")
-    if not isinstance(recipient, str) or recipient.count("@") != 1:
-        raise HTTPException(status_code=409, detail="The notice recipient is unavailable.")
-    recipient_domain = recipient.rsplit("@", 1)[1].strip().lower()
+    recipient_domain = str(notice.get("sent_to_domain") or "").strip().lower()
+    if not recipient_domain:
+        recipient = notice.get("recipient")
+        if not isinstance(recipient, str) or recipient.count("@") != 1:
+            recipient_domain = "—"
+        else:
+            recipient_domain = recipient.rsplit("@", 1)[1].strip().lower()
     if not DOMAIN_PATTERN.fullmatch(recipient_domain):
         raise HTTPException(status_code=409, detail="The notice recipient domain is unavailable.")
     history = _sb_request(
@@ -2515,7 +2581,9 @@ def notice_review_page(notice_id: str, request: Request):
             "status": "eq.ready",
             "select": (
                 "id,target_url,original_url,score,status,created_at,decided_at,"
-                "client_authorized_at,body_text,body_hash,authorized_body_hash"
+                "client_authorized_at,body_text,body_hash,authorized_body_hash,"
+                "lawyer_review_status,lawyer_review_name,lawyer_reviewed_at,"
+                "lawyer_approved_template_hash,manual_sent_at,sent_at"
             ),
             "limit": "1",
         },
@@ -2629,6 +2697,130 @@ def set_contact(notice_id: str, body: ContactRequest, request: Request):
     return {"status": "ready"}
 
 
+@app.post("/api/v1/admin/notices/{notice_id}/lawyer-review")
+def lawyer_review_notice(notice_id: str, body: LawyerReviewRequest, request: Request):
+    admin = _require_admin(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", body.template_hash):
+        raise HTTPException(status_code=422, detail="template_hash must be 64 hexadecimal characters.")
+
+    rows = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,body_text,body_hash,sent_at,manual_sent_at",
+            "limit": "1",
+        },
+    ) or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = rows[0]
+    if notice.get("sent_at") is not None or notice.get("manual_sent_at") is not None:
+        raise HTTPException(status_code=409, detail="A sent notice cannot be reviewed.")
+    if not isinstance(notice.get("body_text"), str) or not notice["body_text"]:
+        raise HTTPException(status_code=422, detail="The notice text is unavailable.")
+    body_hash = _sha256_text(notice["body_text"])
+    if body.template_hash.lower() != body_hash:
+        raise HTTPException(status_code=422, detail="template_hash does not match the current notice text.")
+
+    reviewer_name = body.reviewer_name.strip()
+    if not reviewer_name:
+        raise HTTPException(status_code=422, detail="reviewer_name must contain 1 to 120 characters.")
+    now = datetime.now(timezone.utc).isoformat()
+    if body.status == "approved":
+        update = {
+            "lawyer_review_status": "approved",
+            "lawyer_review_name": reviewer_name,
+            "lawyer_reviewed_at": now,
+            "lawyer_approved_template_hash": body_hash,
+        }
+    else:
+        update = {
+            "lawyer_review_status": "changes_requested",
+            "lawyer_review_name": reviewer_name,
+            "lawyer_reviewed_at": now,
+            "lawyer_approved_template_hash": None,
+        }
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params={"id": f"eq.{notice_id}", "sent_at": "is.null"},
+        json=update,
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="The notice could not be reviewed.")
+    _audit(admin["email"], "lawyer:reviewed", notice_id)
+    return {"status": body.status}
+
+
+@app.post("/api/v1/admin/notices/{notice_id}/record-manual-send")
+def record_manual_send(notice_id: str, body: ManualSendRequest, request: Request):
+    admin = _require_admin(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    try:
+        recipient_domain = _normalize_partner_domain(body.recipient_domain)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    rows = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": (
+                "id,body_text,body_hash,client_authorized_at,authorized_body_hash,"
+                "admin_approved_at,sent_at,manual_sent_at,lawyer_review_status,"
+                "lawyer_approved_template_hash"
+            ),
+            "limit": "1",
+        },
+    ) or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = rows[0]
+    if notice.get("sent_at") is not None or notice.get("manual_sent_at") is not None:
+        raise HTTPException(status_code=409, detail="This notice has already been sent.")
+    body_hash = _sha256_text(str(notice.get("body_text") or ""))
+    if (
+        not notice.get("admin_approved_at")
+        or not notice.get("client_authorized_at")
+        or notice.get("authorized_body_hash") != body_hash
+        or notice.get("body_hash") != body_hash
+        or notice.get("lawyer_review_status") != "approved"
+        or notice.get("lawyer_approved_template_hash") != body_hash
+    ):
+        raise HTTPException(status_code=409, detail="The notice requires both approvals and lawyer approval of this exact text.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "sent_at": "is.null",
+            "lawyer_review_status": "eq.approved",
+            "lawyer_approved_template_hash": f"eq.{body_hash}",
+        },
+        json={
+            "manual_sent_at": now,
+            "manual_sent_by": admin["email"],
+            "manual_sent_note": body.note.strip(),
+            "sent_at": now,
+            "sent_to_domain": recipient_domain,
+            "status": "sent",
+        },
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="The manual send could not be recorded.")
+    _audit(admin["email"], "sent:manual", notice_id)
+    return {"status": "sent"}
+
+
 @app.post("/api/v1/admin/notices/{notice_id}/decide")
 def decide_notice(notice_id: str, body: dict, request: Request):
     admin = _require_admin(request)
@@ -2643,7 +2835,7 @@ def decide_notice(notice_id: str, body: dict, request: Request):
         "/rest/v1/notice_reviews",
         params={
             "id": f"eq.{notice_id}",
-            "select": "id,sent_at,client_authorized_at,authorized_body_hash,body_hash,body_text",
+            "select": "id,sent_at,client_authorized_at,authorized_body_hash,body_hash,body_text,lawyer_review_status,lawyer_approved_template_hash",
             "limit": "1",
         },
     ) or []
@@ -2656,6 +2848,14 @@ def decide_notice(notice_id: str, body: dict, request: Request):
     now = datetime.now(timezone.utc).isoformat()
     actor = admin["email"]
     if decision == "approved":
+        body_hash = hashlib.sha256(notice["body_text"].encode("utf-8")).hexdigest() if isinstance(notice.get("body_text"), str) else ""
+        if notice.get("lawyer_review_status") == "not_required":
+            raise HTTPException(status_code=409, detail="The lawyer must approve this exact text first.")
+        if (
+            notice.get("lawyer_review_status") != "approved"
+            or notice.get("lawyer_approved_template_hash") != body_hash
+        ):
+            raise HTTPException(status_code=409, detail="The lawyer must approve this exact text first.")
         if (
             not notice.get("client_authorized_at")
             or notice.get("authorized_body_hash") != notice.get("body_hash")
@@ -2780,6 +2980,8 @@ def execute_takedown(body: TakedownRequest, request: Request):
 def send_notice(notice_id: str, request: Request):
     admin = _require_admin(request)
     actor = admin.get("email") or "unknown"
+    if not NOTICE_SENDING_ENABLED:
+        raise HTTPException(status_code=503, detail="Automatic sending is switched off.")
     if not UUID_PATTERN.fullmatch(notice_id):
         raise HTTPException(status_code=422, detail="Invalid notice id.")
 
@@ -2790,7 +2992,7 @@ def send_notice(notice_id: str, request: Request):
             "id": f"eq.{notice_id}",
             "select": (
                 "admin_approved_at,client_authorized_at,authorized_body_hash,body_hash,"
-                "body_text,sent_at"
+                "body_text,sent_at,lawyer_review_status,lawyer_approved_template_hash"
             ),
             "limit": "1",
         },
@@ -2807,6 +3009,8 @@ def send_notice(notice_id: str, request: Request):
         or notice.get("body_hash") != hashlib.sha256(notice["body_text"].encode("utf-8")).hexdigest()
         or "alphaguard" in notice["body_text"].casefold()
         or notice.get("sent_at") is not None
+        or notice.get("lawyer_review_status") != "approved"
+        or notice.get("lawyer_approved_template_hash") != notice.get("body_hash")
     ):
         raise HTTPException(
             status_code=409,

@@ -186,7 +186,7 @@ async function loadSupportMessages() {
     const session = await getCurrentSession();
     const token = session?.access_token;
     if (!token) throw new Error('Sign in again to view support messages.');
-    const response = await fetch('/api/v1/admin/support-messages', {
+    const response = await fetch('/api/v1/admin/messages', {
       headers: { Authorization: `Bearer ${token}` },
       cache: 'no-store',
     });
@@ -209,7 +209,7 @@ async function loadSupportMessages() {
       );
       body.appendChild(row);
     });
-    setStatus(status, `${messages.length} message(s). Sender email addresses are not displayed.`);
+    setStatus(status, `${messages.length} message(s).`);
   } catch (err) {
     setStatus(status, err.message || 'Could not load support messages.', true);
   }
@@ -226,7 +226,7 @@ async function loadNotices() {
   // Highest match first, so the strongest cases are reviewed first.
   const { data, error } = await supabase
     .from('notice_reviews')
-    .select('id, target_url, original_url, score, status, decided_by, created_at, sent_at, client_authorized_at, admin_approved_at, body_text, body_hash, authorized_body_hash, partner_match')
+    .select('id, target_url, original_url, score, status, decided_by, created_at, sent_at, client_authorized_at, admin_approved_at, body_text, body_hash, authorized_body_hash, partner_match, lawyer_review_status, lawyer_review_name, lawyer_reviewed_at, lawyer_approved_template_hash, manual_sent_at')
     .order('score', { ascending: false, nullsFirst: false })
     .order('created_at', { ascending: false })
     .limit(100);
@@ -253,7 +253,9 @@ async function loadNotices() {
 
     if (['ready', 'draft', 'client_authorized'].includes(notice.status)) {
       const approve = el('button', { type: 'button', class: 'btn btn-primary' }, 'Approve');
-      approve.disabled = !ownerAuthorized || !bodyMatchesAuthorization;
+      const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
+        && notice.lawyer_approved_template_hash === notice.body_hash;
+      approve.disabled = !ownerAuthorized || !bodyMatchesAuthorization || !lawyerApprovedExact;
       const reject = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Reject');
       approve.addEventListener('click', () => decideNotice(notice.id, 'approved'));
       reject.addEventListener('click', () => decideNotice(notice.id, 'rejected'));
@@ -261,7 +263,9 @@ async function loadNotices() {
       if (approve.disabled) {
         decision.appendChild(el('p', { class: 'muted' }, !ownerAuthorized
           ? 'Disabled: owner authorization is required.'
-          : 'Disabled: body does not match the authorized text.'));
+          : !bodyMatchesAuthorization
+            ? 'Disabled: body does not match the authorized text.'
+            : 'Disabled: lawyer approval of the exact text is required.'));
       }
     } else if (notice.status === 'needs_contact') {
       const input = el('input', { type: 'email', placeholder: 'abuse@host.com', 'aria-label': 'Abuse contact email' });
@@ -269,14 +273,24 @@ async function loadNotices() {
       save.addEventListener('click', () => saveContact(notice.id, input.value.trim()));
       decision.append(input, ' ', save);
     } else if (['approved', 'sending', 'sent'].includes(notice.status)) {
-      const send = el('button', { type: 'button', class: 'btn btn-primary' }, 'Send notice');
-      send.disabled = !notice.admin_approved_at || Boolean(notice.sent_at) || notice.status !== 'approved';
-      send.addEventListener('click', () => sendNotice(notice.id));
-      decision.appendChild(send);
-      if (send.disabled) {
+      const manual = el('button', { type: 'button', class: 'btn btn-primary' }, 'Record manual send');
+      const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
+        && notice.lawyer_approved_template_hash === notice.body_hash;
+      manual.disabled = !notice.admin_approved_at || !ownerAuthorized || !bodyMatchesAuthorization
+        || !lawyerApprovedExact || Boolean(notice.sent_at || notice.manual_sent_at)
+        || notice.status !== 'approved';
+      manual.addEventListener('click', () => recordManualSend(notice.id));
+      decision.appendChild(manual);
+      if (manual.disabled) {
         decision.appendChild(el('p', { class: 'muted' }, notice.sent_at
           ? 'Disabled: this notice was already sent.'
-          : 'Disabled: admin approval is required before sending.'));
+          : !notice.admin_approved_at
+            ? 'Disabled: admin approval is required before recording a send.'
+            : !ownerAuthorized
+              ? 'Disabled: owner authorization is required.'
+              : !lawyerApprovedExact
+                ? 'Disabled: lawyer approval of the exact text is required.'
+                : 'Disabled: body does not match the authorized text.'));
       }
     } else {
       decision.textContent = notice.decided_by
@@ -314,6 +328,7 @@ async function loadNotices() {
         verification.append(
           el('p', {}, `Authorized by owner: ${ownerAuthorized ? 'yes' : 'no'}`),
           el('p', {}, `Body matches authorization: ${bodyMatchesAuthorization ? 'yes' : 'no'}`),
+          el('p', {}, `Lawyer review: ${notice.lawyer_review_status || 'not_required'}`),
           el('p', {}, `Partner list match: ${notice.partner_match ? 'yes' : 'no'}`)
         );
         return verification;
@@ -410,23 +425,82 @@ async function loadNoticeReview(id) {
     $('notice-review-target').textContent = `Target URL: ${notice.target_url || '—'}`;
     $('notice-review-original').textContent = `Original URL: ${notice.original_url || '—'}`;
     $('notice-review-score').textContent = `Score: ${notice.score == null ? 'manual' : `${Number(notice.score).toFixed(1)}%`}`;
+    $('notice-template-hash').value = notice.body_hash || '';
     let bodyMatchesAuthorization = false;
     try {
       bodyMatchesAuthorization = await noticeBodyMatchesAuthorization(notice);
     } catch (e) {
       bodyMatchesAuthorization = false;
     }
-    approve.disabled = !notice.client_authorized_at || !bodyMatchesAuthorization;
+    const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
+      && notice.lawyer_approved_template_hash === notice.body_hash;
+    approve.disabled = !notice.client_authorized_at || !bodyMatchesAuthorization || !lawyerApprovedExact;
     approve.onclick = () => decideNotice(notice.id, 'approved');
+    $('notice-lawyer-approve').onclick = () => lawyerReviewNotice(notice.id, 'approved');
+    $('notice-lawyer-changes').onclick = () => lawyerReviewNotice(notice.id, 'changes_requested');
     approve.hidden = false;
     setStatus(status, approve.disabled
       ? (!notice.client_authorized_at
         ? 'Approve disabled: owner authorization is required.'
-        : 'Approve disabled: body does not match the authorized text.')
+        : !bodyMatchesAuthorization
+          ? 'Approve disabled: body does not match the authorized text.'
+          : 'Approve disabled: lawyer approval of the exact text is required.')
       : 'Review the evidence before approving.');
   } catch (err) {
     setStatus(status, err.message || 'Could not load this notice for review.', true);
   }
+}
+
+async function lawyerReviewNotice(id, reviewStatus) {
+  const status = $('notice-review-status');
+  const reviewerName = $('notice-reviewer-name').value.trim();
+  const templateHash = $('notice-template-hash').value.trim();
+  if (!reviewerName) {
+    setStatus(status, 'Enter the reviewer name.', true);
+    return;
+  }
+  try {
+    const session = await getCurrentSession();
+    const token = session?.access_token;
+    const response = await fetch(`/api/v1/admin/notices/${encodeURIComponent(id)}/lawyer-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        status: reviewStatus,
+        reviewer_name: reviewerName,
+        template_hash: templateHash,
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not record the lawyer review.');
+    setStatus(status, `Lawyer review: ${data.status}.`);
+    await loadNoticeReview(id);
+  } catch (err) {
+    setStatus(status, err.message || 'Could not record the lawyer review.', true);
+  }
+}
+
+async function recordManualSend(id) {
+  const status = $('notice-status');
+  const recipientDomain = window.prompt('Recipient domain (domain only):', '');
+  if (recipientDomain === null) return;
+  const note = window.prompt('Manual send note (optional):', '') || '';
+  setStatus(status, 'Recording manual send…');
+  try {
+    const session = await getCurrentSession();
+    const token = session?.access_token;
+    const response = await fetch(`/api/v1/admin/notices/${encodeURIComponent(id)}/record-manual-send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ recipient_domain: recipientDomain.trim(), note }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not record the manual send.');
+    setStatus(status, 'Manual send recorded.');
+  } catch (err) {
+    setStatus(status, err.message || 'Could not record the manual send.', true);
+  }
+  await loadNotices();
 }
 
 async function saveContact(id, email) {

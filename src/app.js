@@ -626,11 +626,13 @@ function renderNoticeResult(result) {
   const authorized = Boolean(result.client_authorized_at);
   const sent = Boolean(result.sent_at);
   const approved = Boolean(result.admin_approved_at);
+  const lawyerStatus = result.lawyer_review_status || 'not_required';
   const steps = el('ol', { 'aria-label': 'Notice steps' });
   [
     ['Found', Boolean(result.created_at)],
     ['Draft ready', hasBody],
     ['Authorized by you', authorized],
+    [`Lawyer review (${lawyerStatus})`, lawyerStatus === 'approved'],
     ['Approved by AlphaGuard', approved],
     ['Sent', sent],
     ['Rechecked', Boolean(result.recheck_status || result.recheck_at)],
@@ -669,11 +671,11 @@ function renderNoticeResult(result) {
     });
     actions.append(
       authorize,
-      el('p', { class: 'muted' }, 'Authorizing lets AlphaGuard send this exact text to the host or platform named on the notice, after AlphaGuard approves it. Nothing is sent without both approvals.')
+      el('p', { class: 'muted' }, 'Authorizing lets AlphaGuard send this exact text to the host or platform named on the notice, after AlphaGuard approves it. Nothing is sent without both approvals and a legal review.')
     );
   }
   if (authorized && !approved) {
-    actionStatus.textContent = 'Authorized. Waiting for AlphaGuard approval.';
+    actionStatus.textContent = 'Authorized. Waiting for AlphaGuard review.';
   }
   if (result.status === 'approved' || result.status === 'sent') {
     const report = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Download notice report (PDF)');
@@ -713,7 +715,7 @@ async function updateNotice(id, operation, bodyText, button, status) {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(errorText(data, 'Could not update this notice.'));
-    if (operation === 'authorize') setStatus(status, 'Authorized. Waiting for AlphaGuard approval.');
+    if (operation === 'authorize') setStatus(status, 'Authorized. Waiting for AlphaGuard review.');
     await loadResults();
   } catch (err) {
     button.disabled = false;

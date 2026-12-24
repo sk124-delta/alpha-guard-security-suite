@@ -114,6 +114,12 @@
           <p id="notice-review-target"></p>
           <p id="notice-review-original"></p>
           <p id="notice-review-score"></p>
+          <label for="notice-reviewer-name">Reviewer name</label>
+          <input id="notice-reviewer-name" type="text" maxlength="120" />
+          <label for="notice-template-hash">Template hash</label>
+          <input id="notice-template-hash" type="text" maxlength="64" readonly />
+          <button type="button" id="notice-lawyer-approve" class="btn btn-primary">Approve</button>
+          <button type="button" id="notice-lawyer-changes" class="btn btn-ghost">Request changes</button>
           <p id="notice-review-status" class="status" role="status" aria-live="polite"></p>
           <button type="button" id="notice-review-approve" class="btn btn-primary">Approve</button>
           <a href="admin.html">Back to admin</a>
