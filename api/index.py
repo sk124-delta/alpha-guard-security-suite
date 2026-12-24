@@ -491,7 +491,7 @@ def _send_mail(
     html_body: str,
     attachments: list[dict[str, str]] | None = None,
     reply_to: str | None = None,
-) -> None:
+) -> object:
     if not RESEND_API_KEY or not MAIL_SENDER:
         raise RuntimeError("Email is not configured.")
     resend.api_key = RESEND_API_KEY
@@ -505,7 +505,7 @@ def _send_mail(
         message["attachments"] = attachments
     if reply_to:
         message["reply_to"] = reply_to
-    resend.Emails.send(message)
+    return resend.Emails.send(message)
 
 
 # ---------- sign-up welcome and store registration
@@ -979,14 +979,16 @@ def send_my_message(body: SupportMessageRequest, request: Request):
         f"<p><strong>Message:</strong><br>{html.escape(message_text).replace(chr(10), '<br>')}</p>"
     )
     try:
-        _send_mail(
+        response = _send_mail(
             SUPPORT_EMAIL,
             f"[AlphaGuard] {body.topic}: {subject_store}",
             email_body,
             reply_to=sender_email,
         )
-    except Exception:
-        logger.warning("Support message email delivery failed.")
+        if isinstance(response, dict) and "id" in response:
+            return {"status": "sent"}
+    except Exception as exc:
+        logger.warning("Support message email delivery failed (%s).", type(exc).__name__)
         raise HTTPException(
             status_code=502,
             detail="Message saved, but the email could not be sent. We will follow up.",
