@@ -985,8 +985,8 @@ def send_my_message(body: SupportMessageRequest, request: Request):
             email_body,
             reply_to=sender_email,
         )
-        if isinstance(response, dict) and "id" in response:
-            return {"status": "sent"}
+        if not (isinstance(response, dict) and response.get("id")):
+            raise RuntimeError("Resend returned no message id.")
     except Exception as exc:
         logger.warning("Support message email delivery failed (%s).", type(exc).__name__)
         raise HTTPException(
