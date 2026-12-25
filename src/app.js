@@ -601,33 +601,150 @@ async function loadResults() {
       return;
     }
 
-    data.forEach((result) => {
-      const item = el('li');
-      const target = el('p');
-      target.append('Target: ', resultUrlLink(result.target_url));
-      const original = el('p');
-      original.append('Original: ', resultUrlLink(result.original_url));
-      item.append(
-        target,
-        original,
-        el('p', {}, result.score == null ? 'Similarity unavailable' : `Similarity: ${Number(result.score).toFixed(1)}%`),
-        el('p', {}, `Status: ${result.status || 'unknown'}`),
-        el('p', {}, 'Possible copies are reviewed before any notice is prepared.'),
-        el('p', {}, result.sent_at ? `Sent: ${formatResultTime(result.sent_at)}` : 'Not sent')
-      );
-      if (Array.isArray(result.history) && result.history.length) {
-        const history = el('ul');
-        result.history.forEach((entry) => {
-          history.appendChild(el('li', {}, `${formatResultTime(entry.created_at)} · ${entry.action}`));
-        });
-        item.append(el('p', {}, 'Notice history'), history);
-      }
-      list.appendChild(item);
-    });
+    data.forEach((result) => list.appendChild(renderNoticeResult(result)));
     list.hidden = false;
     empty.hidden = true;
   } catch (err) {
     empty.textContent = err.message || 'Could not load results right now.';
+  }
+}
+
+function renderNoticeResult(result) {
+  const item = el('li');
+  const target = el('p');
+  target.append('Target: ', resultUrlLink(result.target_url));
+  const original = el('p');
+  original.append('Original: ', resultUrlLink(result.original_url));
+  item.append(
+    target,
+    original,
+    el('p', {}, result.score == null ? 'Similarity unavailable' : `Similarity: ${Number(result.score).toFixed(1)}%`),
+    el('p', {}, `Status: ${result.status || 'unknown'}`)
+  );
+
+  const hasBody = typeof result.body_text === 'string' && result.body_text.length > 0;
+  const authorized = Boolean(result.client_authorized_at);
+  const sent = Boolean(result.sent_at);
+  const approved = Boolean(result.admin_approved_at);
+  const lawyerStatus = result.lawyer_review_status || 'not_required';
+  const steps = el('ol', { 'aria-label': 'Notice steps' });
+  [
+    ['Found', Boolean(result.created_at)],
+    ['Draft ready', hasBody],
+    ['Authorized by you', authorized],
+    [`Lawyer review (${lawyerStatus})`, lawyerStatus === 'approved'],
+    ['Approved by AlphaGuard', approved],
+    ['Sent', sent],
+    ['Rechecked', Boolean(result.recheck_status || result.recheck_at)],
+  ].forEach(([label, complete]) => {
+    steps.appendChild(el('li', {}, `${label}: ${complete ? 'complete' : 'waiting'}`));
+  });
+  item.appendChild(steps);
+
+  const editor = el('textarea', { rows: '10', maxlength: '8000', 'aria-label': 'Notice body' });
+  editor.textContent = hasBody ? result.body_text : '';
+  editor.disabled = authorized || sent;
+  item.append(
+    el('label', {}, 'Notice wording'),
+    editor,
+    el('p', { class: 'muted' }, 'Edit the wording above. The signature lines are fixed. You will authorize the exact text in the next step.')
+  );
+  const actionStatus = el('p', { class: 'status', role: 'status', 'aria-live': 'polite' });
+  const actions = el('div', { class: 'step-actions' });
+
+  if (!hasBody && !authorized && !sent) {
+    const generate = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Generate notice');
+    generate.addEventListener('click', () => updateNotice(result.id, 'draft', null, generate, actionStatus));
+    actions.appendChild(generate);
+  }
+  if (hasBody && !authorized && !sent) {
+    const save = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Save changes');
+    save.addEventListener('click', () => updateNotice(result.id, 'body', editor.value, save, actionStatus));
+    actions.appendChild(save);
+    const authorize = el('button', { type: 'button', class: 'btn btn-primary' }, 'Authorize this notice');
+    authorize.addEventListener('click', () => {
+      if (editor.value !== result.body_text) {
+        setStatus(actionStatus, 'Save changes before authorizing this text.', true);
+        return;
+      }
+      updateNotice(result.id, 'authorize', null, authorize, actionStatus);
+    });
+    actions.append(
+      authorize,
+      el('p', { class: 'muted' }, 'Authorizing lets AlphaGuard send this exact text to the host or platform named on the notice, after AlphaGuard approves it. Nothing is sent without both approvals and a legal review.')
+    );
+  }
+  if (authorized && !approved) {
+    actionStatus.textContent = 'Authorized. Waiting for AlphaGuard review.';
+  }
+  if (result.status === 'approved' || result.status === 'sent') {
+    const report = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Download notice report (PDF)');
+    report.addEventListener('click', () => downloadOwnerPdf(
+      `/api/v1/me/notices/${encodeURIComponent(result.id)}/report.pdf`,
+      `notice-${result.id}-report.pdf`,
+      actionStatus
+    ));
+    actions.appendChild(report);
+  }
+  item.append(actions, actionStatus);
+  if (Array.isArray(result.history) && result.history.length) {
+    const history = el('ul');
+    result.history.forEach((entry) => {
+      history.appendChild(el('li', {}, `${formatResultTime(entry.created_at)} · ${entry.action}`));
+    });
+    item.append(el('p', {}, 'Notice history'), history);
+  }
+  return item;
+}
+
+async function updateNotice(id, operation, bodyText, button, status) {
+  button.disabled = true;
+  setStatus(status, 'Saving…');
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to update this notice.');
+    const path = operation === 'draft' ? 'draft' : operation === 'body' ? 'body' : 'authorize';
+    const method = operation === 'body' ? 'PATCH' : 'POST';
+    const response = await fetch(`/api/v1/me/notices/${encodeURIComponent(id)}/${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(operation === 'body' ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(operation === 'body' ? { body: JSON.stringify({ body_text: bodyText }) } : {}),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(data, 'Could not update this notice.'));
+    if (operation === 'authorize') setStatus(status, 'Authorized. Waiting for AlphaGuard review.');
+    await loadResults();
+  } catch (err) {
+    button.disabled = false;
+    setStatus(status, err.message || 'Could not update this notice.', true);
+  }
+}
+
+async function downloadOwnerPdf(path, filename, status) {
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to download this report.');
+    const response = await fetch(path, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(errorText(data, `Could not download the report (HTTP ${response.status}).`));
+    }
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = el('a', { href: objectUrl, download: filename });
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    setStatus(status, 'PDF downloaded.');
+  } catch (err) {
+    setStatus(status, err.message || 'Could not download the report.', true);
   }
 }
 
@@ -732,10 +849,13 @@ function renderStoreSerpApiKeys(stores, token) {
 
 async function loadShareStores() {
   const select = $('share-store');
+  const partnerStore = $('partner-store');
   const button = $('share-results');
   const status = $('share-status');
   select.replaceChildren();
+  partnerStore.replaceChildren();
   button.disabled = true;
+  $('partner-add').disabled = true;
 
   let token = null;
   try {
@@ -767,6 +887,7 @@ async function loadShareStores() {
 
   if (!stores.length) {
     setStatus(status, 'Add a store before sharing results.', true);
+    await loadPartners(token);
     return;
   }
 
@@ -775,11 +896,144 @@ async function loadShareStores() {
     option.value = String(store.id);
     option.textContent = store.store_url;
     select.appendChild(option);
+    const partnerOption = document.createElement('option');
+    partnerOption.value = String(store.id);
+    partnerOption.textContent = store.store_url;
+    partnerStore.appendChild(partnerOption);
   });
   select.value = String(stores[0].id);
+  partnerStore.value = String(stores[0].id);
+  $('partner-add').disabled = false;
   button.disabled = false;
   setStatus(status, `${stores.length} store(s) loaded.`);
   renderStoreSerpApiKeys(stores, token);
+  await loadPartners(token);
+}
+
+async function loadPartners(token) {
+  const status = $('partner-status');
+  const list = $('partner-list');
+  list.replaceChildren();
+  setStatus(status, 'Loading…');
+  try {
+    const response = await fetch('/api/v1/me/partners', {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    const partners = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(partners, 'Could not load your partners.'));
+    if (!Array.isArray(partners)) throw new Error('Unexpected response from the server.');
+    partners.forEach((partner) => {
+      const item = el('li');
+      const details = el('p', {}, [
+        partner.partner_name || '',
+        partner.partner_website || '',
+        partner.relationship || '',
+      ].filter(Boolean).join(' · '));
+      details.append(
+        document.createTextNode(' · '),
+        el('span', {}, partner.verified ? 'Verified by AlphaGuard' : 'Pending verification')
+      );
+      const remove = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Remove');
+      remove.addEventListener('click', () => removePartner(partner.id, remove));
+      item.append(details, remove);
+      list.appendChild(item);
+    });
+    setStatus(status, `${partners.length} partner(s).`);
+  } catch (err) {
+    setStatus(status, err.message || 'Could not load your partners.', true);
+  }
+}
+
+async function removePartner(id, button) {
+  button.disabled = true;
+  setStatus($('partner-status'), 'Removing partner…');
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to manage partners.');
+    const response = await fetch(`/api/v1/me/partners/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(data, 'Could not remove the partner.'));
+    await loadPartners(token);
+  } catch (err) {
+    button.disabled = false;
+    setStatus($('partner-status'), err.message || 'Could not remove the partner.', true);
+  }
+}
+
+async function submitPartner(event) {
+  event.preventDefault();
+  const status = $('partner-status');
+  const button = $('partner-add');
+  const payload = {
+    partner_name: $('partner-name').value.trim(),
+    partner_website: $('partner-website').value.trim(),
+    relationship: $('partner-relationship').value.trim(),
+    store_id: $('partner-store').value,
+  };
+  if (!payload.partner_name || !payload.partner_website || !payload.store_id) {
+    setStatus(status, 'Enter a partner name, website, and store.', true);
+    return;
+  }
+  button.disabled = true;
+  setStatus(status, 'Adding partner…');
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to manage partners.');
+    const response = await fetch('/api/v1/me/partners', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(data, 'Could not add the partner.'));
+    $('partner-name').value = '';
+    $('partner-website').value = '';
+    $('partner-relationship').value = '';
+    await loadPartners(token);
+  } catch (err) {
+    setStatus(status, err.message || 'Could not add the partner.', true);
+  } finally {
+    button.disabled = !$('partner-store').value;
+  }
+}
+
+async function submitSupportMessage(event) {
+  event.preventDefault();
+  const status = $('message-status');
+  const button = $('message-send');
+  const message = $('message-text').value;
+  if (!message.trim() || message.length > 2000) {
+    setStatus(status, 'Enter a message between 1 and 2000 characters.', true);
+    return;
+  }
+  button.disabled = true;
+  setStatus(status, 'Sending…');
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to send a message.');
+    const response = await fetch('/api/v1/me/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ topic: $('message-topic').value, message }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 429) {
+      setStatus(status, 'You have sent several messages this hour. Please wait before sending another.', true);
+      return;
+    }
+    if (!response.ok) throw new Error(errorText(data, 'Could not send your message.'));
+    $('message-text').value = '';
+    $('message-counter').textContent = '0 / 2000';
+    setStatus(status, 'Message sent. We will reply to your email.');
+  } catch (err) {
+    setStatus(status, err.message || 'Could not send your message.', true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function shareResults() {
@@ -859,11 +1113,21 @@ async function loadNotices() {
     }
     notices.forEach((n) => {
       const row = el('tr');
+      const bodyMatchesAuthorization = Boolean(
+        n.body_hash && n.authorized_body_hash === n.body_hash
+      );
+      const verification = el('td');
+      verification.append(
+        el('p', {}, `Authorized by owner: ${n.client_authorized_at ? 'yes' : 'no'}`),
+        el('p', {}, `Body matches authorization: ${bodyMatchesAuthorization ? 'yes' : 'no'}`),
+        el('p', {}, `Partner list match: ${n.partner_match ? 'yes' : 'no'}`)
+      );
       row.append(
         el('td', {}, `#${n.id ?? ''} · ${n.target_url ?? ''}`),
         el('td', {}, n.original_url ?? ''),
         el('td', {}, n.score != null ? `${n.score}%` : ''),
-        el('td', {}, n.status ?? '')
+        el('td', {}, n.status ?? ''),
+        verification
       );
       body.appendChild(row);
     });
@@ -1008,6 +1272,16 @@ function bindEvents() {
   $('form-forgot').addEventListener('submit', handleForgot);
 
   $('load-notices').addEventListener('click', loadNotices);
+  $('download-store-report').addEventListener('click', () => downloadOwnerPdf(
+    '/api/v1/me/report.pdf',
+    'store-report.pdf',
+    $('store-report-status')
+  ));
+  $('partner-form').addEventListener('submit', submitPartner);
+  $('message-form').addEventListener('submit', submitSupportMessage);
+  $('message-text').addEventListener('input', () => {
+    $('message-counter').textContent = `${$('message-text').value.length} / 2000`;
+  });
   $('share-results').addEventListener('click', shareResults);
   $('connect-store-form').addEventListener('submit', async (event) => {
     event.preventDefault();

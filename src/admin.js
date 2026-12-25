@@ -27,6 +27,16 @@ function formatTime(value) {
   return new Date(value).toLocaleString();
 }
 
+async function noticeBodyMatchesAuthorization(notice) {
+  if (!notice.body_text || !notice.body_hash || !notice.authorized_body_hash
+      || notice.authorized_body_hash !== notice.body_hash || !window.crypto?.subtle) return false;
+  const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(notice.body_text));
+  const actualHash = Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+  return actualHash === notice.body_hash;
+}
+
 // Only http and https links are shown as clickable, so a stored value can never run as script.
 function safeLink(url, label) {
   let parsed;
@@ -88,7 +98,7 @@ async function checkAccess() {
 // ---------- tabs
 
 function showTab(name) {
-  ['support', 'notices', 'auth', 'audit'].forEach((tab) => {
+  ['support', 'support-messages', 'notices', 'auth', 'audit'].forEach((tab) => {
     $(`tab-${tab}`).hidden = tab !== name;
   });
   document.querySelectorAll('[data-tab]').forEach((btn) => {
@@ -167,6 +177,44 @@ async function changeTicketStatus(id, nextStatus, select) {
   select.blur();
 }
 
+async function loadSupportMessages() {
+  const status = $('support-messages-status');
+  const body = $('support-messages-rows');
+  body.replaceChildren();
+  setStatus(status, 'Loading…');
+  try {
+    const session = await getCurrentSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Sign in again to view support messages.');
+    const response = await fetch('/api/v1/admin/messages', {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    const messages = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof messages?.detail === 'string'
+      ? messages.detail : 'Could not load support messages.');
+    if (!Array.isArray(messages)) throw new Error('Unexpected response from the server.');
+    if (!messages.length) {
+      setStatus(status, 'No support messages yet.');
+      return;
+    }
+    messages.forEach((message) => {
+      const row = el('tr');
+      row.append(
+        el('td', {}, formatTime(message.created_at)),
+        el('td', {}, message.topic || ''),
+        el('td', {}, message.sender_email || '—'),
+        el('td', {}, message.store_url || '—'),
+        el('td', {}, message.message || '')
+      );
+      body.appendChild(row);
+    });
+    setStatus(status, `${messages.length} message(s).`);
+  } catch (err) {
+    setStatus(status, err.message || 'Could not load support messages.', true);
+  }
+}
+
 // ---------- notice queue
 
 async function loadNotices() {
@@ -178,7 +226,7 @@ async function loadNotices() {
   // Highest match first, so the strongest cases are reviewed first.
   const { data, error } = await supabase
     .from('notice_reviews')
-    .select('id, target_url, original_url, score, status, decided_by, client_approved_at, created_at')
+    .select('id, target_url, original_url, score, status, decided_by, created_at, sent_at, client_authorized_at, admin_approved_at, body_text, body_hash, authorized_body_hash, partner_match, lawyer_review_status, lawyer_review_name, lawyer_reviewed_at, lawyer_approved_template_hash, manual_sent_at')
     .order('score', { ascending: false, nullsFirst: false })
     .order('created_at', { ascending: false })
     .limit(100);
@@ -192,25 +240,58 @@ async function loadNotices() {
   }
   setStatus(status, `${data.length} notice(s), highest match first.`);
 
-  data.forEach((notice) => {
+  for (const notice of data) {
     const row = el('tr');
     const decision = el('td');
+    let bodyMatchesAuthorization = false;
+    try {
+      bodyMatchesAuthorization = await noticeBodyMatchesAuthorization(notice);
+    } catch (e) {
+      bodyMatchesAuthorization = false;
+    }
+    const ownerAuthorized = Boolean(notice.client_authorized_at);
 
-    if (notice.status === 'ready') {
+    if (['ready', 'draft', 'client_authorized'].includes(notice.status)) {
       const approve = el('button', { type: 'button', class: 'btn btn-primary' }, 'Approve');
+      const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
+        && notice.lawyer_approved_template_hash === notice.body_hash;
+      approve.disabled = !ownerAuthorized || !bodyMatchesAuthorization || !lawyerApprovedExact;
       const reject = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Reject');
       approve.addEventListener('click', () => decideNotice(notice.id, 'approved'));
       reject.addEventListener('click', () => decideNotice(notice.id, 'rejected'));
       decision.append(approve, ' ', reject);
+      if (approve.disabled) {
+        decision.appendChild(el('p', { class: 'muted' }, !ownerAuthorized
+          ? 'Disabled: owner authorization is required.'
+          : !bodyMatchesAuthorization
+            ? 'Disabled: body does not match the authorized text.'
+            : 'Disabled: lawyer approval of the exact text is required.'));
+      }
     } else if (notice.status === 'needs_contact') {
       const input = el('input', { type: 'email', placeholder: 'abuse@host.com', 'aria-label': 'Abuse contact email' });
       const save = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Save contact');
       save.addEventListener('click', () => saveContact(notice.id, input.value.trim()));
       decision.append(input, ' ', save);
-    } else if (notice.status === 'approved') {
-      const send = el('button', { type: 'button', class: 'btn btn-primary' }, 'Send notice');
-      send.addEventListener('click', () => sendNotice(notice.id));
-      decision.append(send);
+    } else if (['approved', 'sending', 'sent'].includes(notice.status)) {
+      const manual = el('button', { type: 'button', class: 'btn btn-primary' }, 'Record manual send');
+      const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
+        && notice.lawyer_approved_template_hash === notice.body_hash;
+      manual.disabled = !notice.admin_approved_at || !ownerAuthorized || !bodyMatchesAuthorization
+        || !lawyerApprovedExact || Boolean(notice.sent_at || notice.manual_sent_at)
+        || notice.status !== 'approved';
+      manual.addEventListener('click', () => recordManualSend(notice.id));
+      decision.appendChild(manual);
+      if (manual.disabled) {
+        decision.appendChild(el('p', { class: 'muted' }, notice.sent_at
+          ? 'Disabled: this notice was already sent.'
+          : !notice.admin_approved_at
+            ? 'Disabled: admin approval is required before recording a send.'
+            : !ownerAuthorized
+              ? 'Disabled: owner authorization is required.'
+              : !lawyerApprovedExact
+                ? 'Disabled: lawyer approval of the exact text is required.'
+                : 'Disabled: body does not match the authorized text.'));
+      }
     } else {
       decision.textContent = notice.decided_by
         ? `${notice.status} by ${notice.decided_by}`
@@ -241,14 +322,22 @@ async function loadNotices() {
       el('td', {}, formatTime(notice.created_at)),
       links,
       el('td', {}, scoreText),
-      el('td', {}, notice.status === 'approved'
-        ? `${notice.status} · Client approved: ${notice.client_approved_at ? 'yes' : 'waiting'}`
-        : notice.status),
+      el('td', {}, notice.status || ''),
+      (() => {
+        const verification = el('td');
+        verification.append(
+          el('p', {}, `Authorized by owner: ${ownerAuthorized ? 'yes' : 'no'}`),
+          el('p', {}, `Body matches authorization: ${bodyMatchesAuthorization ? 'yes' : 'no'}`),
+          el('p', {}, `Lawyer review: ${notice.lawyer_review_status || 'not_required'}`),
+          el('p', {}, `Partner list match: ${notice.partner_match ? 'yes' : 'no'}`)
+        );
+        return verification;
+      })(),
       decision
     );
     body.appendChild(row);
 
-    const panelCell = el('td', { colspan: '5', hidden: true });
+    const panelCell = el('td', { colspan: '6', hidden: true });
     const panelRow = el('tr');
     panelRow.appendChild(panelCell);
     body.appendChild(panelRow);
@@ -283,7 +372,7 @@ async function loadNotices() {
       });
       panelCell.appendChild(list);
     });
-  });
+  }
 }
 
 async function downloadEvidence(id) {
@@ -336,12 +425,82 @@ async function loadNoticeReview(id) {
     $('notice-review-target').textContent = `Target URL: ${notice.target_url || '—'}`;
     $('notice-review-original').textContent = `Original URL: ${notice.original_url || '—'}`;
     $('notice-review-score').textContent = `Score: ${notice.score == null ? 'manual' : `${Number(notice.score).toFixed(1)}%`}`;
+    $('notice-template-hash').value = notice.body_hash || '';
+    let bodyMatchesAuthorization = false;
+    try {
+      bodyMatchesAuthorization = await noticeBodyMatchesAuthorization(notice);
+    } catch (e) {
+      bodyMatchesAuthorization = false;
+    }
+    const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
+      && notice.lawyer_approved_template_hash === notice.body_hash;
+    approve.disabled = !notice.client_authorized_at || !bodyMatchesAuthorization || !lawyerApprovedExact;
     approve.onclick = () => decideNotice(notice.id, 'approved');
+    $('notice-lawyer-approve').onclick = () => lawyerReviewNotice(notice.id, 'approved');
+    $('notice-lawyer-changes').onclick = () => lawyerReviewNotice(notice.id, 'changes_requested');
     approve.hidden = false;
-    setStatus(status, 'Review the evidence before approving.');
+    setStatus(status, approve.disabled
+      ? (!notice.client_authorized_at
+        ? 'Approve disabled: owner authorization is required.'
+        : !bodyMatchesAuthorization
+          ? 'Approve disabled: body does not match the authorized text.'
+          : 'Approve disabled: lawyer approval of the exact text is required.')
+      : 'Review the evidence before approving.');
   } catch (err) {
     setStatus(status, err.message || 'Could not load this notice for review.', true);
   }
+}
+
+async function lawyerReviewNotice(id, reviewStatus) {
+  const status = $('notice-review-status');
+  const reviewerName = $('notice-reviewer-name').value.trim();
+  const templateHash = $('notice-template-hash').value.trim();
+  if (!reviewerName) {
+    setStatus(status, 'Enter the reviewer name.', true);
+    return;
+  }
+  try {
+    const session = await getCurrentSession();
+    const token = session?.access_token;
+    const response = await fetch(`/api/v1/admin/notices/${encodeURIComponent(id)}/lawyer-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        status: reviewStatus,
+        reviewer_name: reviewerName,
+        template_hash: templateHash,
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not record the lawyer review.');
+    setStatus(status, `Lawyer review: ${data.status}.`);
+    await loadNoticeReview(id);
+  } catch (err) {
+    setStatus(status, err.message || 'Could not record the lawyer review.', true);
+  }
+}
+
+async function recordManualSend(id) {
+  const status = $('notice-status');
+  const recipientDomain = window.prompt('Recipient domain (domain only):', '');
+  if (recipientDomain === null) return;
+  const note = window.prompt('Manual send note (optional):', '') || '';
+  setStatus(status, 'Recording manual send…');
+  try {
+    const session = await getCurrentSession();
+    const token = session?.access_token;
+    const response = await fetch(`/api/v1/admin/notices/${encodeURIComponent(id)}/record-manual-send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ recipient_domain: recipientDomain.trim(), note }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not record the manual send.');
+    setStatus(status, 'Manual send recorded.');
+  } catch (err) {
+    setStatus(status, err.message || 'Could not record the manual send.', true);
+  }
+  await loadNotices();
 }
 
 async function saveContact(id, email) {
@@ -390,7 +549,7 @@ async function decideNotice(id, decision) {
 async function sendNotice(id) {
   const status = $('notice-status');
   const confirmed = window.confirm(
-    'Send this takedown notice now? It is sent in the name of AlphaGuard and cannot be recalled. Continue only if the evidence has been reviewed.'
+    'Send this notice to the host or platform abuse contact stored on the notice? Continue only if the evidence and both approvals have been verified.'
   );
   if (!confirmed) return;
 
@@ -496,6 +655,7 @@ function bind() {
       const tab = btn.dataset.tab;
       showTab(tab);
       if (tab === 'support') await loadTickets();
+      if (tab === 'support-messages') await loadSupportMessages();
       if (tab === 'notices') await loadNotices();
       if (tab === 'auth') await loadAuthorizations();
       if (tab === 'audit') await loadAudit();
@@ -505,6 +665,7 @@ function bind() {
     btn.addEventListener('click', () => {
       const which = btn.dataset.refresh;
       if (which === 'support') loadTickets();
+      if (which === 'support-messages') loadSupportMessages();
       if (which === 'notices') loadNotices();
       if (which === 'audit') loadAudit();
     });

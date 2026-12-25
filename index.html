@@ -195,6 +195,8 @@
 
       <div class="card">
         <h3>Scan results</h3>
+        <button type="button" id="download-store-report" class="btn btn-secondary">Download store report (PDF)</button>
+        <p id="store-report-status" class="status" role="status" aria-live="polite"></p>
         <p id="results-empty" class="muted">Matches are reviewed before anything is sent. You'll see confirmed results here.</p>
         <ul id="results-list" hidden></ul>
         <p class="muted">Results are reviewed by AlphaGuard before any action.</p>
@@ -214,6 +216,44 @@
         </div>
       </div>
 
+      <section class="card" aria-labelledby="partners-title">
+        <h3 id="partners-title">Your authorized partners</h3>
+        <p class="muted">List businesses authorized to use your photos. We record them as client-declared until we verify them. Matches on these domains are reviewed by AlphaGuard, not ignored.</p>
+        <form id="partner-form" class="form-grid">
+          <label for="partner-store">Store</label>
+          <select id="partner-store" required></select>
+          <label for="partner-name">Partner name</label>
+          <input id="partner-name" type="text" maxlength="120" required>
+          <label for="partner-website">Partner website</label>
+          <input id="partner-website" type="text" maxlength="2048" placeholder="example.com or https://example.com" required>
+          <label for="partner-relationship">Relationship (optional)</label>
+          <input id="partner-relationship" type="text" maxlength="200">
+          <button type="submit" id="partner-add" class="btn btn-primary">Add</button>
+        </form>
+        <p id="partner-status" class="status" role="status" aria-live="polite"></p>
+        <ul id="partner-list"></ul>
+      </section>
+
+      <section class="card" aria-labelledby="message-title">
+        <h3 id="message-title">Send us a message</h3>
+        <form id="message-form" class="form-grid">
+          <label for="message-topic">Topic</label>
+          <select id="message-topic" required>
+            <option>Copy alert</option>
+            <option>Notice help</option>
+            <option>Partner list</option>
+            <option>Billing</option>
+            <option>Other</option>
+          </select>
+          <label for="message-text">Message</label>
+          <textarea id="message-text" maxlength="2000" rows="6" required></textarea>
+          <p id="message-counter" class="muted">0 / 2000</p>
+          <button type="submit" id="message-send" class="btn btn-primary">Send message</button>
+        </form>
+        <p id="message-status" class="status" role="status" aria-live="polite"></p>
+        <p class="muted">Reply to a message by replying directly to our email response.</p>
+      </section>
+
       <div class="card">
         <h3>Subscription</h3>
         <p id="plan-detail" class="muted">Sign in to see your plan.</p>
@@ -228,7 +268,7 @@
         <p id="notice-status" class="status" role="status" aria-live="polite"></p>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Notice and target</th><th>Recipient</th><th>Similarity</th><th>Status</th></tr></thead>
+            <thead><tr><th>Notice and target</th><th>Original</th><th>Similarity</th><th>Status</th><th>Authorization and partner match</th></tr></thead>
             <tbody id="notice-rows"></tbody>
           </table>
         </div>
