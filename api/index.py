@@ -1496,7 +1496,7 @@ def create_result_share(body: ShareRequest, request: Request):
 
 
 @app.get("/api/v1/shared/{token}")
-def shared_results(token: str):
+def shared_results(token: str, request: Request):
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     shares = _sb_request(
         "GET",
@@ -1532,7 +1532,7 @@ def shared_results(token: str):
     notices = _all_notice_rows({
         "store_id": f"eq.{share['store_id']}",
         "status": "in.(ready,draft,client_authorized,approved,rejected,sending,sent,send_failed,needs_contact)",
-        "select": "id,target_url,original_url,score,status,created_at,sent_at,body_text,recheck_status",
+        "select": "id,target_url,original_url,score,status,created_at,sent_at,body_hash,recheck_status",
         "order": "created_at.desc,id.desc",
     })
     copy_statuses = {
@@ -1552,7 +1552,7 @@ def shared_results(token: str):
             "status": notice.get("status"),
             "created_at": notice.get("created_at"),
             "sent_at": notice.get("sent_at"),
-            "has_body": bool(notice.get("body_text")),
+            "has_body": bool(notice.get("body_hash")),
         })
         if notice.get("status") == "sent":
             sent.append({
@@ -1564,6 +1564,47 @@ def shared_results(token: str):
                 "sent_at": notice.get("sent_at"),
                 "recheck_status": notice.get("recheck_status"),
             })
+    if "text/html" in request.headers.get("accept", "").lower():
+        def escaped(value):
+            return html.escape("" if value is None else str(value), quote=True)
+
+        def linked_url(value):
+            raw = "" if value is None else str(value)
+            label = escaped(raw or "—")
+            try:
+                parsed = urlsplit(raw)
+            except ValueError:
+                return label
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+                return label
+            return f'<a href="{escaped(raw)}">{label}</a>'
+
+        rows = copies if copies else sent
+        table_rows = "".join(
+            "<tr>"
+            f"<td>{linked_url(copy.get('target_url'))}</td>"
+            f"<td>{linked_url(copy.get('original_url'))}</td>"
+            f"<td>{escaped(copy.get('score')) if copy.get('score') is not None else '—'}</td>"
+            f"<td>{escaped(copy.get('status')) if copy.get('status') is not None else '—'}</td>"
+            "</tr>"
+            for copy in rows
+        )
+        empty_message = (
+            "<p>No copies have been recorded for this store yet.</p>"
+            if not copies and not sent
+            else ""
+        )
+        content = (
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<title>Copies found for this store</title></head><body>"
+            "<h1>Copies found for this store</h1>"
+            "<table><thead><tr><th>Copy</th><th>Original</th>"
+            "<th>Similarity</th><th>Status</th></tr></thead>"
+            f"<tbody>{table_rows}</tbody></table>{empty_message}"
+            "</body></html>"
+        )
+        return Response(content=content, media_type="text/html", headers={"Cache-Control": "no-store"})
     return JSONResponse(content={"copies": copies, "sent": sent}, headers={"Cache-Control": "no-store"})
 
 

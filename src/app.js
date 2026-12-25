@@ -663,55 +663,37 @@ function renderNoticeResult(result) {
   });
   item.appendChild(steps);
 
-  const editor = el('textarea', { rows: '10', maxlength: '8000', 'aria-label': 'Notice body' });
-  editor.textContent = hasBody ? result.body_text : '';
-  editor.disabled = authorized || sent;
-  item.append(
-    el('label', {}, 'Notice wording'),
-    editor,
-    el('p', { class: 'muted' }, 'Edit the wording above. The signature lines are fixed. You will authorize the exact text in the next step.')
-  );
   const actionStatus = el('p', { class: 'status', role: 'status', 'aria-live': 'polite' });
   const actions = el('div', { class: 'step-actions' });
 
-  if (!hasBody && !authorized && !sent) {
+  if (hasBody) {
+    const wording = el('textarea', { rows: '10', 'aria-label': 'Notice wording' });
+    wording.readOnly = true;
+    wording.textContent = result.body_text;
+    item.append(el('label', {}, 'Notice wording'), wording);
+  }
+
+  if (sent) {
+    actionStatus.textContent = 'Sent.';
+  } else if (authorized) {
+    actionStatus.textContent = 'Authorized. Waiting for AlphaGuard review.';
+  } else if (!hasBody) {
     const generate = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Generate notice');
     generate.addEventListener('click', () => updateNotice(result.id, 'draft', null, generate, actionStatus));
     actions.appendChild(generate);
-  }
-  if (hasBody && !authorized && !sent) {
-    const save = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Save changes');
-    save.addEventListener('click', () => updateNotice(result.id, 'body', editor.value, save, actionStatus));
-    actions.appendChild(save);
-    const authorize = el('button', { type: 'button', class: 'btn btn-primary' }, 'Authorize this notice');
+  } else if (hasBody) {
+    const authorize = el('button', { type: 'button', class: 'btn btn-primary' }, 'Authorize');
     authorize.addEventListener('click', () => {
-      if (editor.value !== result.body_text) {
-        setStatus(actionStatus, 'Save changes before authorizing this text.', true);
-        return;
-      }
       updateNotice(result.id, 'authorize', null, authorize, actionStatus);
     });
     actions.append(
-      authorize,
-      el('p', { class: 'muted' }, 'Authorizing lets AlphaGuard send this exact text to the host or platform named on the notice, after AlphaGuard approves it. Nothing is sent without both approvals and a legal review.')
+      el(
+        'p',
+        { class: 'muted' },
+        'Read the notice above. Authorizing lets AlphaGuard send this exact text to the host named on the notice, after AlphaGuard approves it.'
+      ),
+      authorize
     );
-  }
-  if (authorized && !approved) {
-    actionStatus.textContent = 'Authorized. Waiting for AlphaGuard review.';
-  }
-  if (result.status === 'approved' || result.status === 'sent') {
-    const report = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Download notice report (PDF)');
-    report.addEventListener('click', () => downloadOwnerPdf(
-      `/api/v1/me/notices/${encodeURIComponent(result.id)}/report.pdf`,
-      `notice-${result.id}-report.pdf`,
-      actionStatus
-    ));
-    actions.appendChild(report);
-  }
-  if (result.status === 'sent') {
-    const recheck = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Check if still live');
-    recheck.addEventListener('click', () => recheckNotice(result.id, recheck, actionStatus));
-    actions.appendChild(recheck);
   }
   item.append(actions, actionStatus);
   if (Array.isArray(result.history) && result.history.length) {
