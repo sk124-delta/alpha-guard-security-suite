@@ -98,7 +98,7 @@ def send_dmca_notice(
         response = requests.post(
             RESEND_API_URL,
             json={
-                "from": f"AlphaGuard Legal <{sender_email}>",
+                "from": f"Rights holder notice <{sender_email}>",
                 "to": [recipient],
                 "reply_to": sender_email,
                 "subject": subject,
@@ -218,10 +218,9 @@ def create_dmca_notice_draft(
             '<h2 style="color: #b91c1c; border-bottom: 2px solid #b91c1c; padding-bottom: 10px;">'
             "DMCA TAKEDOWN NOTICE</h2>"
             "<p><strong>To the Site Administrator / Host Abuse Department:</strong></p>"
-            "<p>This is a notice under the Digital Millennium Copyright Act, "
-            "17 U.S.C. &sect; 512(c)(3). AlphaGuard Security Suite is the authorized "
-            f"agent of <strong>{safe_owner}</strong>, the owner of the copyrighted "
-            f"images described below. Material on <strong>{safe_infringing_host}</strong> "
+            "<p>I am the owner of the copyrighted images described below, or I am "
+            "authorized to act for "
+            f"<strong>{safe_owner}</strong>. Material on <strong>{safe_infringing_host}</strong> "
             "appears to use those images without authorization.</p>"
             '<div style="background-color: #f8fafc; padding: 15px; '
             'border-left: 4px solid #b91c1c; margin: 20px 0;">'
@@ -229,8 +228,7 @@ def create_dmca_notice_draft(
             f"{safe_infringing_url}</p>"
             "<p><strong>Original copyrighted work:</strong><br>"
             f"{safe_asset_url}</p></div>"
-            "<p>The match was identified by the AlphaGuard image similarity "
-            "scanner.</p>"
+            "<p>The match was identified by automated image comparison.</p>"
             "<h3>Requested action</h3>"
             "<p>Please remove or disable access to the infringing material. We ask "
             f"that you confirm by replying to {safe_sender} within "
@@ -240,8 +238,9 @@ def create_dmca_notice_draft(
             "the law. The information in this notice is accurate, and under penalty "
             "of perjury, I am authorized to act on behalf of the owner of the "
             "exclusive rights allegedly infringed.</p>"
-            "<p>Signed: /AlphaGuard Legal Enforcement Team/<br>"
-            f"Contact: {safe_sender}</p>"
+            "<p>Signed: [rights holder full name]<br>"
+            "Title: [title]<br>"
+            "Contact: [email]</p>"
             f"{recipient_note}"
             "</div>"
         ),
