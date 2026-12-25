@@ -46,6 +46,7 @@
     <div id="admin-app" hidden>
       <div class="tabs" role="tablist" aria-label="Admin sections">
         <button type="button" role="tab" data-tab="support" aria-selected="true">Support tickets</button>
+        <button type="button" role="tab" data-tab="support-messages" aria-selected="false">Support messages</button>
         <button type="button" role="tab" data-tab="notices" aria-selected="false">Notice queue</button>
         <button type="button" role="tab" data-tab="auth" aria-selected="false">Authorizations</button>
         <button type="button" role="tab" data-tab="audit" aria-selected="false">Audit log</button>
@@ -77,6 +78,20 @@
         </div>
       </section>
 
+      <section id="tab-support-messages" class="card" hidden>
+        <div class="section-head">
+          <h2>Support messages</h2>
+          <button type="button" class="btn btn-secondary" data-refresh="support-messages">Refresh</button>
+        </div>
+        <p id="support-messages-status" class="status" role="status" aria-live="polite"></p>
+        <div class="table-wrap">
+          <table>
+          <thead><tr><th>Received</th><th>Topic</th><th>Sender email</th><th>Store</th><th>Message</th></tr></thead>
+            <tbody id="support-messages-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
       <!-- Notice queue -->
       <section id="tab-notices" class="card" hidden>
         <div class="section-head">
@@ -89,7 +104,7 @@
           <p id="notice-status" class="status" role="status" aria-live="polite"></p>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Received</th><th>Copy found at</th><th>Original</th><th>Score</th><th>Status</th><th>Decision</th></tr></thead>
+              <thead><tr><th>Received</th><th>Copy and original</th><th>Score</th><th>Status</th><th>Authorization and partner match</th><th>Decision</th></tr></thead>
               <tbody id="notice-rows"></tbody>
             </table>
           </div>
@@ -99,6 +114,12 @@
           <p id="notice-review-target"></p>
           <p id="notice-review-original"></p>
           <p id="notice-review-score"></p>
+          <label for="notice-reviewer-name">Reviewer name</label>
+          <input id="notice-reviewer-name" type="text" maxlength="120" />
+          <label for="notice-template-hash">Template hash</label>
+          <input id="notice-template-hash" type="text" maxlength="64" readonly />
+          <button type="button" id="notice-lawyer-approve" class="btn btn-primary">Approve</button>
+          <button type="button" id="notice-lawyer-changes" class="btn btn-ghost">Request changes</button>
           <p id="notice-review-status" class="status" role="status" aria-live="polite"></p>
           <button type="button" id="notice-review-approve" class="btn btn-primary">Approve</button>
           <a href="admin.html">Back to admin</a>
