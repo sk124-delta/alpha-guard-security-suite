@@ -1480,7 +1480,7 @@ def admin_notices(request: Request):
                 "id,target_url,original_url,score,status,decided_by,created_at,sent_at,"
                 "client_authorized_at,admin_approved_at,body_hash,authorized_body_hash,partner_match,"
                 "lawyer_review_status,lawyer_review_name,lawyer_reviewed_at,"
-                "lawyer_approved_template_hash,manual_sent_at"
+                "lawyer_approved_template_hash,manual_sent_at,recipient,recipient_source"
             ),
             "order": "created_at.desc",
             "limit": "100",
@@ -1894,7 +1894,8 @@ def _match_row(
         contact = None
     if not contact:
         return {**base, "status": "needs_contact", "recipient": None,
-                "sender": LEGAL_SENDER or None, "subject": None, "body_html": None}
+                "recipient_source": "whois", "sender": LEGAL_SENDER or None,
+                "subject": None, "body_html": None}
     draft = create_dmca_notice_draft(
         host_abuse_email=contact,
         target_infringing_url=target,
@@ -1903,8 +1904,15 @@ def _match_row(
         store_domain=normalize_domain(store["store_url"]),
         recipient_source="whois",
     )
-    return {**base, "status": "ready", "recipient": draft["recipient"], "sender": draft["sender"],
-            "subject": draft["subject"], "body_html": None}
+    return {
+        **base,
+        "status": "ready",
+        "recipient": draft["recipient"],
+        "recipient_source": draft["recipient_source"],
+        "sender": draft["sender"],
+        "subject": draft["subject"],
+        "body_html": None,
+    }
 
 
 def _owner_access(user_id, trial_ends_at) -> str:
@@ -2691,8 +2699,14 @@ def set_contact(notice_id: str, body: ContactRequest, request: Request):
         "PATCH",
         "/rest/v1/notice_reviews",
         params={"id": f"eq.{notice_id}", "status": "eq.needs_contact"},
-        json={"status": "ready", "recipient": draft["recipient"], "sender": draft["sender"],
-              "subject": draft["subject"], "body_html": None},
+        json={
+            "status": "ready",
+            "recipient": draft["recipient"],
+            "recipient_source": draft["recipient_source"],
+            "sender": draft["sender"],
+            "subject": draft["subject"],
+            "body_html": None,
+        },
         prefer="return=minimal",
     )
     _audit(admin.get("email") or "unknown", "contact_set", notice_id)
@@ -2963,6 +2977,7 @@ def execute_takedown(body: TakedownRequest, request: Request):
             "status": "ready",
             "partner_match": _notice_partner_match(str(body.store_id), body.target_infringing_url),
             "recipient": draft["recipient"],
+            "recipient_source": draft["recipient_source"],
             "sender": draft["sender"],
             "subject": draft["subject"],
             "body_html": None,

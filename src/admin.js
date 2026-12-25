@@ -226,7 +226,7 @@ async function loadNotices() {
   // Highest match first, so the strongest cases are reviewed first.
   const { data, error } = await supabase
     .from('notice_reviews')
-    .select('id, target_url, original_url, score, status, decided_by, created_at, sent_at, client_authorized_at, admin_approved_at, body_text, body_hash, authorized_body_hash, partner_match, lawyer_review_status, lawyer_review_name, lawyer_reviewed_at, lawyer_approved_template_hash, manual_sent_at')
+    .select('id, target_url, original_url, score, status, decided_by, created_at, sent_at, client_authorized_at, admin_approved_at, body_text, body_hash, authorized_body_hash, partner_match, lawyer_review_status, lawyer_review_name, lawyer_reviewed_at, lawyer_approved_template_hash, manual_sent_at, recipient, recipient_source')
     .order('score', { ascending: false, nullsFirst: false })
     .order('created_at', { ascending: false })
     .limit(100);
@@ -250,6 +250,9 @@ async function loadNotices() {
       bodyMatchesAuthorization = false;
     }
     const ownerAuthorized = Boolean(notice.client_authorized_at);
+    const recipient = typeof notice.recipient === 'string' && notice.recipient.trim()
+      ? notice.recipient.trim()
+      : null;
 
     if (['ready', 'draft', 'client_authorized'].includes(notice.status)) {
       const approve = el('button', { type: 'button', class: 'btn btn-primary' }, 'Approve');
@@ -267,18 +270,13 @@ async function loadNotices() {
             ? 'Disabled: body does not match the authorized text.'
             : 'Disabled: lawyer approval of the exact text is required.'));
       }
-    } else if (notice.status === 'needs_contact') {
-      const input = el('input', { type: 'email', placeholder: 'abuse@host.com', 'aria-label': 'Abuse contact email' });
-      const save = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Save contact');
-      save.addEventListener('click', () => saveContact(notice.id, input.value.trim()));
-      decision.append(input, ' ', save);
     } else if (['approved', 'sending', 'sent'].includes(notice.status)) {
       const manual = el('button', { type: 'button', class: 'btn btn-primary' }, 'Record manual send');
       const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
         && notice.lawyer_approved_template_hash === notice.body_hash;
       manual.disabled = !notice.admin_approved_at || !ownerAuthorized || !bodyMatchesAuthorization
         || !lawyerApprovedExact || Boolean(notice.sent_at || notice.manual_sent_at)
-        || notice.status !== 'approved';
+        || notice.status !== 'approved' || !recipient;
       manual.addEventListener('click', () => recordManualSend(notice.id));
       decision.appendChild(manual);
       if (manual.disabled) {
@@ -326,11 +324,24 @@ async function loadNotices() {
       (() => {
         const verification = el('td');
         verification.append(
+          el('p', {}, `Recipient: ${recipient || 'missing'}`),
+          el('p', {}, `Source: ${notice.recipient_source === 'whois'
+            ? 'WHOIS (check before sending)'
+            : notice.recipient_source === 'provided' ? 'provided' : 'unknown'}`),
           el('p', {}, `Authorized by owner: ${ownerAuthorized ? 'yes' : 'no'}`),
           el('p', {}, `Body matches authorization: ${bodyMatchesAuthorization ? 'yes' : 'no'}`),
           el('p', {}, `Lawyer review: ${notice.lawyer_review_status || 'not_required'}`),
           el('p', {}, `Partner list match: ${notice.partner_match ? 'yes' : 'no'}`)
         );
+        if (!recipient) {
+          const input = el('input', {
+            type: 'email',
+            'aria-label': 'Abuse contact email',
+          });
+          const save = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Save contact');
+          save.addEventListener('click', () => saveContact(notice.id, input.value.trim()));
+          verification.append(input, save);
+        }
         return verification;
       })(),
       decision
