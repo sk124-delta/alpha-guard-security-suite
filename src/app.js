@@ -1001,41 +1001,6 @@ async function submitPartner(event) {
   }
 }
 
-async function submitSupportMessage(event) {
-  event.preventDefault();
-  const status = $('message-status');
-  const button = $('message-send');
-  const message = $('message-text').value;
-  if (!message.trim() || message.length > 2000) {
-    setStatus(status, 'Enter a message between 1 and 2000 characters.', true);
-    return;
-  }
-  button.disabled = true;
-  setStatus(status, 'Sending…');
-  try {
-    const token = await accessToken();
-    if (!token) throw new Error('Sign in again to send a message.');
-    const response = await fetch('/api/v1/me/messages', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ topic: $('message-topic').value, message }),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (response.status === 429) {
-      setStatus(status, 'You have sent several messages this hour. Please wait before sending another.', true);
-      return;
-    }
-    if (!response.ok) throw new Error(errorText(data, 'Could not send your message.'));
-    $('message-text').value = '';
-    $('message-counter').textContent = '0 / 2000';
-    setStatus(status, 'Message sent. We will reply to your email.');
-  } catch (err) {
-    setStatus(status, err.message || 'Could not send your message.', true);
-  } finally {
-    button.disabled = false;
-  }
-}
-
 async function shareResults() {
   const select = $('share-store');
   const button = $('share-results');
@@ -1278,10 +1243,6 @@ function bindEvents() {
     $('store-report-status')
   ));
   $('partner-form').addEventListener('submit', submitPartner);
-  $('message-form').addEventListener('submit', submitSupportMessage);
-  $('message-text').addEventListener('input', () => {
-    $('message-counter').textContent = `${$('message-text').value.length} / 2000`;
-  });
   $('share-results').addEventListener('click', shareResults);
   $('connect-store-form').addEventListener('submit', async (event) => {
     event.preventDefault();
