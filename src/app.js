@@ -581,10 +581,12 @@ async function loadResults() {
   if (!currentUser) return;
   const empty = $('results-empty');
   const list = $('results-list');
+  const summary = $('copy-summary');
   list.replaceChildren();
   list.hidden = true;
   empty.hidden = false;
   empty.textContent = 'Loading results…';
+  summary.textContent = '';
 
   try {
     const token = await accessToken();
@@ -596,6 +598,17 @@ async function loadResults() {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(errorText(data, 'Could not load results.'));
     if (!Array.isArray(data)) throw new Error('Could not load results.');
+    const total = data.length;
+    const awaitingApproval = data.filter((result) =>
+      ['ready', 'draft'].includes(result.status) && !result.client_authorized_at
+    ).length;
+    const sent = data.filter((result) =>
+      result.status === 'sent' || Boolean(result.sent_at)
+    ).length;
+    const removed = data.filter((result) => result.recheck_status === 'removed').length;
+    summary.textContent = total
+      ? `Copies found: ${total} · Awaiting your approval: ${awaitingApproval} · Sent: ${sent} · Removed: ${removed}`
+      : 'No copies found yet.';
     if (!data.length) {
       empty.textContent = "Matches are reviewed before anything is sent. You'll see confirmed results here.";
       return;
@@ -611,6 +624,7 @@ async function loadResults() {
 
 function renderNoticeResult(result) {
   const item = el('li');
+  const sent = result.status === 'sent' || Boolean(result.sent_at);
   const target = el('p');
   target.append('Target: ', resultUrlLink(result.target_url));
   const original = el('p');
@@ -621,10 +635,18 @@ function renderNoticeResult(result) {
     el('p', {}, result.score == null ? 'Similarity unavailable' : `Similarity: ${Number(result.score).toFixed(1)}%`),
     el('p', {}, `Status: ${result.status || 'unknown'}`)
   );
+  if (!sent) {
+    const createdAt = new Date(result.created_at).getTime();
+    const days = Number.isFinite(createdAt)
+      ? Math.max(0, Math.floor((Date.now() - createdAt) / 86400000))
+      : 0;
+    const age = el('p');
+    age.textContent = `Found ${days} days ago, no action yet.`;
+    item.appendChild(age);
+  }
 
   const hasBody = typeof result.body_text === 'string' && result.body_text.length > 0;
   const authorized = Boolean(result.client_authorized_at);
-  const sent = Boolean(result.sent_at);
   const approved = Boolean(result.admin_approved_at);
   const lawyerStatus = result.lawyer_review_status || 'not_required';
   const steps = el('ol', { 'aria-label': 'Notice steps' });
@@ -686,6 +708,11 @@ function renderNoticeResult(result) {
     ));
     actions.appendChild(report);
   }
+  if (result.status === 'sent') {
+    const recheck = el('button', { type: 'button', class: 'btn btn-secondary' }, 'Check if still live');
+    recheck.addEventListener('click', () => recheckNotice(result.id, recheck, actionStatus));
+    actions.appendChild(recheck);
+  }
   item.append(actions, actionStatus);
   if (Array.isArray(result.history) && result.history.length) {
     const history = el('ul');
@@ -695,6 +722,29 @@ function renderNoticeResult(result) {
     item.append(el('p', {}, 'Notice history'), history);
   }
   return item;
+}
+
+async function recheckNotice(id, button, status) {
+  button.disabled = true;
+  setStatus(status, 'Checking copy status…');
+  try {
+    const token = await accessToken();
+    if (!token) throw new Error('Sign in again to check this copy.');
+    const response = await fetch(`/api/v1/me/notices/${encodeURIComponent(id)}/recheck`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(errorText(data, 'Could not check this copy.'));
+    if (!['still live', 'removed', 'unreachable'].includes(data.status)) {
+      throw new Error('Could not check this copy.');
+    }
+    status.textContent = `Re-check status: ${data.status}`;
+  } catch (err) {
+    setStatus(status, err.message || 'Could not check this copy.', true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function updateNotice(id, operation, bodyText, button, status) {
@@ -723,7 +773,7 @@ async function updateNotice(id, operation, bodyText, button, status) {
   }
 }
 
-async function downloadOwnerPdf(path, filename, status) {
+async function downloadOwnerFile(path, filename, status, successMessage) {
   try {
     const token = await accessToken();
     if (!token) throw new Error('Sign in again to download this report.');
@@ -742,10 +792,19 @@ async function downloadOwnerPdf(path, filename, status) {
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    setStatus(status, 'PDF downloaded.');
+    setStatus(status, successMessage);
   } catch (err) {
     setStatus(status, err.message || 'Could not download the report.', true);
   }
+}
+
+function downloadCopiesCsv() {
+  return downloadOwnerFile(
+    '/api/v1/me/copies.csv',
+    'alphaguard-copies.csv',
+    $('store-report-status'),
+    'CSV downloaded.'
+  );
 }
 
 function renderStoreSerpApiKeys(stores, token) {
@@ -1237,11 +1296,13 @@ function bindEvents() {
   $('form-forgot').addEventListener('submit', handleForgot);
 
   $('load-notices').addEventListener('click', loadNotices);
-  $('download-store-report').addEventListener('click', () => downloadOwnerPdf(
+  $('download-store-report').addEventListener('click', () => downloadOwnerFile(
     '/api/v1/me/report.pdf',
     'store-report.pdf',
-    $('store-report-status')
+    $('store-report-status'),
+    'PDF downloaded.'
   ));
+  $('download-copies-csv').addEventListener('click', downloadCopiesCsv);
   $('partner-form').addEventListener('submit', submitPartner);
   $('share-results').addEventListener('click', shareResults);
   $('connect-store-form').addEventListener('submit', async (event) => {

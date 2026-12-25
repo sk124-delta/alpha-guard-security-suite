@@ -11,6 +11,8 @@
   DELETE /api/v1/me/partners/{id}                authenticated: removes the caller's partner
   POST /api/v1/me/messages                      authenticated: saves and emails a support message
   GET  /api/v1/me/results                       authenticated: reviewed results for the caller
+  GET  /api/v1/me/copies.csv                    authenticated: caller's copies as CSV
+  POST /api/v1/me/notices/{id}/recheck          authenticated: manually rechecks a sent notice
   GET  /api/v1/me/report.pdf                    authenticated: caller's store report
   GET  /api/v1/me/notices/{id}/report.pdf       authenticated: caller's approved notice report
   POST /api/v1/me/notices/{id}/draft            authenticated: generates the caller's notice draft
@@ -1116,19 +1118,17 @@ def _all_notice_rows(params: dict) -> list:
         offset += len(page)
 
 
-@app.get("/api/v1/me/results")
-def my_results(request: Request):
-    user = _require_signed_in_user(request)
+def _owner_result_notices(user_id: str) -> list:
     stores = _sb_request(
         "GET",
         "/rest/v1/stores",
-        params={"user_id": f"eq.{user['id']}", "select": "id", "limit": "1000"},
+        params={"user_id": f"eq.{user_id}", "select": "id", "limit": "1000"},
     ) or []
     store_ids = [str(store["id"]) for store in stores if store.get("id") is not None]
     if not store_ids:
         return []
 
-    notices = _all_notice_rows({
+    return _all_notice_rows({
         "store_id": f"in.({','.join(store_ids)})",
         "status": "in.(ready,draft,client_authorized,approved,rejected,sending,sent,send_failed,needs_contact)",
         "select": (
@@ -1138,6 +1138,12 @@ def my_results(request: Request):
         ),
         "order": "created_at.desc,id.desc",
     })
+
+
+@app.get("/api/v1/me/results")
+def my_results(request: Request):
+    user = _require_signed_in_user(request)
+    notices = _owner_result_notices(user["id"])
     if not notices:
         return []
 
@@ -1200,6 +1206,41 @@ def my_results(request: Request):
     ]
 
 
+@app.get("/api/v1/me/copies.csv")
+def my_copies_csv(request: Request):
+    user = _require_signed_in_user(request)
+    notices = _owner_result_notices(user["id"])
+    fields = (
+        "target_url",
+        "original_url",
+        "score",
+        "status",
+        "created_at",
+        "sent_at",
+        "recheck_status",
+    )
+    rows = [fields]
+    rows.extend(
+        tuple(notice.get(field) for field in fields)
+        for notice in notices
+    )
+    content = "\r\n".join(
+        ",".join(
+            '"' + ("" if value is None else str(value)).replace('"', '""') + '"'
+            for value in row
+        )
+        for row in rows
+    ) + "\r\n"
+    return Response(
+        content=content,
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": 'attachment; filename="alphaguard-copies.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.get("/api/v1/me/notices/pending-approval")
 def my_notices_pending_approval(request: Request):
     user = _require_signed_in_user(request)
@@ -1225,6 +1266,73 @@ def my_notices_pending_approval(request: Request):
         },
     ) or []
     return JSONResponse(content=notices, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/v1/me/notices/{notice_id}/recheck")
+def recheck_my_notice(notice_id: str, request: Request):
+    user = _require_signed_in_user(request)
+    if not UUID_PATTERN.fullmatch(notice_id):
+        raise HTTPException(status_code=404, detail="Notice not found.")
+
+    notices = _sb_request(
+        "GET",
+        "/rest/v1/notice_reviews",
+        params={
+            "id": f"eq.{notice_id}",
+            "select": "id,store_id,target_url,status",
+            "limit": "1",
+        },
+    ) or []
+    if not notices:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice = notices[0]
+
+    stores = _sb_request(
+        "GET",
+        "/rest/v1/stores",
+        params={
+            "id": f"eq.{notice.get('store_id')}",
+            "select": "id,user_id",
+            "limit": "1",
+        },
+    ) or []
+    if not stores or stores[0].get("user_id") != user["id"]:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    if notice.get("status") != "sent":
+        raise HTTPException(status_code=409, detail="Only sent notices can be rechecked.")
+
+    recheck_status = "unreachable"
+    try:
+        target_url = notice.get("target_url")
+        if not isinstance(target_url, str):
+            raise ValueError("Target URL is unavailable.")
+        _validate_public_url(target_url)
+        with public_only_session() as session:
+            with session.get(
+                target_url,
+                timeout=10,
+                allow_redirects=False,
+                stream=True,
+            ) as response:
+                if response.status_code == 200:
+                    recheck_status = "still live"
+                elif response.status_code in {404, 410}:
+                    recheck_status = "removed"
+    except (requests.RequestException, ValueError):
+        recheck_status = "unreachable"
+
+    recheck_at = datetime.now(timezone.utc).isoformat()
+    updated = _sb_request(
+        "PATCH",
+        "/rest/v1/notice_reviews",
+        params={"id": f"eq.{notice_id}", "status": "eq.sent"},
+        json={"recheck_status": recheck_status, "recheck_at": recheck_at},
+        prefer="return=representation",
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="The sent notice could not be rechecked.")
+    _audit(user["id"], "recheck:manual", notice_id)
+    return {"status": recheck_status, "recheck_at": recheck_at}
 
 
 @app.post("/api/v1/me/notices/{notice_id}/approve")
