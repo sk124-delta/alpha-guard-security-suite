@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Sitemap: https://www.alphaguardsuite.com/sitemap.xml
+Disallow: /admin.html
+Disallow: /update-password.html
