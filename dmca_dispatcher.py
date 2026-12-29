@@ -218,6 +218,7 @@ def create_dmca_notice_draft(
             '<h2 style="color: #b91c1c; border-bottom: 2px solid #b91c1c; padding-bottom: 10px;">'
             "DMCA TAKEDOWN NOTICE</h2>"
             "<p><strong>To the Site Administrator / Host Abuse Department:</strong></p>"
+            "<p>This is a notice under the Digital Millennium Copyright Act, 17 U.S.C. &sect; 512(c)(3).</p>"
             "<p>I am the owner of the copyrighted images described below, or I am "
             "authorized to act for "
             f"<strong>{safe_owner}</strong>. Material on <strong>{safe_infringing_host}</strong> "
