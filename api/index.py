@@ -1496,7 +1496,7 @@ def create_result_share(body: ShareRequest, request: Request):
 
 
 @app.get("/api/v1/shared/{token}")
-def shared_results(token: str):
+def shared_results(token: str, request: Request):
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     shares = _sb_request(
         "GET",
@@ -1532,7 +1532,7 @@ def shared_results(token: str):
     notices = _all_notice_rows({
         "store_id": f"eq.{share['store_id']}",
         "status": "in.(ready,draft,client_authorized,approved,rejected,sending,sent,send_failed,needs_contact)",
-        "select": "id,target_url,original_url,score,status,created_at,sent_at,body_text,recheck_status",
+        "select": "id,target_url,original_url,score,status,created_at,sent_at,body_hash,recheck_status",
         "order": "created_at.desc,id.desc",
     })
     copy_statuses = {
@@ -1552,7 +1552,7 @@ def shared_results(token: str):
             "status": notice.get("status"),
             "created_at": notice.get("created_at"),
             "sent_at": notice.get("sent_at"),
-            "has_body": bool(notice.get("body_text")),
+            "has_body": bool(notice.get("body_hash")),
         })
         if notice.get("status") == "sent":
             sent.append({
@@ -1564,6 +1564,47 @@ def shared_results(token: str):
                 "sent_at": notice.get("sent_at"),
                 "recheck_status": notice.get("recheck_status"),
             })
+    if "text/html" in request.headers.get("accept", "").lower():
+        def escaped(value):
+            return html.escape("" if value is None else str(value), quote=True)
+
+        def linked_url(value):
+            raw = "" if value is None else str(value)
+            label = escaped(raw or "—")
+            try:
+                parsed = urlsplit(raw)
+            except ValueError:
+                return label
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+                return label
+            return f'<a href="{escaped(raw)}">{label}</a>'
+
+        rows = copies if copies else sent
+        table_rows = "".join(
+            "<tr>"
+            f"<td>{linked_url(copy.get('target_url'))}</td>"
+            f"<td>{linked_url(copy.get('original_url'))}</td>"
+            f"<td>{escaped(copy.get('score')) if copy.get('score') is not None else '—'}</td>"
+            f"<td>{escaped(copy.get('status')) if copy.get('status') is not None else '—'}</td>"
+            "</tr>"
+            for copy in rows
+        )
+        empty_message = (
+            "<p>No copies have been recorded for this store yet.</p>"
+            if not copies and not sent
+            else ""
+        )
+        content = (
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<title>Copies found for this store</title></head><body>"
+            "<h1>Copies found for this store</h1>"
+            "<table><thead><tr><th>Copy</th><th>Original</th>"
+            "<th>Similarity</th><th>Status</th></tr></thead>"
+            f"<tbody>{table_rows}</tbody></table>{empty_message}"
+            "</body></html>"
+        )
+        return Response(content=content, media_type="text/html", headers={"Cache-Control": "no-store"})
     return JSONResponse(content={"copies": copies, "sent": sent}, headers={"Cache-Control": "no-store"})
 
 
@@ -2079,164 +2120,230 @@ def _owner_account_email(user_id: str) -> str:
 
 
 def run_scan_cycle() -> dict:
+    summary = {
+        "status": "ok",
+        "stores": 0,
+        "images": 0,
+        "matches_saved": 0,
+        "needs_contact": 0,
+        "errors": 0,
+        "stores_selected": 0,
+        "stores_scanned": 0,
+        "stores_skipped": 0,
+    }
     if not SERPAPI_KEY:
-        return {"status": "skipped", "reason": "SERPAPI_KEY is not set"}
+        summary["status"] = "skipped"
+        summary["reason"] = "SERPAPI_KEY is not set"
+        return summary
     started = time.monotonic()
 
     def out_of_time() -> bool:
         return time.monotonic() - started > SCAN_BUDGET_SECONDS
 
-    summary = {"stores": 0, "images": 0, "matches_saved": 0, "needs_contact": 0, "errors": 0}
     stores = _sb_request(
         "GET",
         "/rest/v1/stores",
         params={
             "active": "eq.true",
-            "select": "id,store_url,user_id,trial_ends_at",
+            "select": "id,store_url,user_id,trial_ends_at,active",
             "order": "last_scanned_at.asc.nullsfirst",
             "limit": str(MAX_STORES_PER_RUN),
         },
     ) or []
+    summary["stores_selected"] = len(stores)
 
     for store in stores:
-        if out_of_time() or summary["images"] >= MAX_IMAGES_PER_RUN:
-            break
-        access = _owner_access(store.get("user_id"), store.get("trial_ends_at"))
-        if access == "blocked":
-            logger.info("Skipped store %s: no active subscription or trial", store["id"])
-            continue
-        image_cap = MAX_IMAGES_PER_TRIAL_STORE if access == "trial" else MAX_IMAGES_PER_STORE
-        summary["stores"] += 1
-        alert_ids = []
-        new_copy_count = 0
+        store_id = store.get("id")
+        process_store = False
+        processed_without_error = False
         try:
-            own_host = normalize_domain(store["store_url"])
-            partner_domains = _partner_domains_for_store(str(store["id"]))
-            originals = _product_image_urls(store["store_url"])[:image_cap]
-        except Exception:
-            summary["errors"] += 1
-            continue
-
-        for original in originals:
-            if out_of_time() or summary["images"] >= MAX_IMAGES_PER_RUN:
-                break
-            summary["images"] += 1
-            try:
-                original_hash = compute_image_hash(original)
-                matches = search_web_for_matches(original, SERPAPI_KEY, max_results=10)
-            except (ValueError, RuntimeError, OSError, requests.RequestException):
-                summary["errors"] += 1
+            if out_of_time():
+                summary["stores_skipped"] += 1
+                logger.info("Store %s: skipped: scan budget exhausted", store_id)
+                continue
+            if summary["images"] >= MAX_IMAGES_PER_RUN:
+                summary["stores_skipped"] += 1
+                logger.info("Store %s: skipped: image limit reached", store_id)
+                continue
+            if store.get("active") is False:
+                summary["stores_skipped"] += 1
+                logger.info("Store %s: skipped: inactive", store_id)
+                continue
+            if not store.get("user_id"):
+                summary["stores_skipped"] += 1
+                logger.info("Store %s: skipped: no owner", store_id)
                 continue
 
-            for match in matches:
-                if out_of_time():
-                    break
-                host = urlsplit(match["url"]).hostname or ""
-                if not host or host == own_host or host.endswith("." + own_host):
-                    continue
-                # Compare pictures, not pages: the scanner returns the match's image link as well.
-                image_url = match.get("image")
-                if not image_url:
-                    continue
-                try:
-                    similarity = compare_hashes(original_hash, compute_image_hash(image_url))
-                except Exception:
-                    continue
-                if similarity < MATCH_THRESHOLD:
-                    continue
-                try:
-                    if access == "trial":
-                        created_after = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-                        recent_drafts = _sb_request(
-                            "GET",
-                            "/rest/v1/notice_reviews",
-                            params={
-                                "store_id": f"eq.{store['id']}",
-                                "created_at": f"gte.{created_after}",
-                                "select": "id",
-                            },
-                        ) or []
-                        if len(recent_drafts) >= 1:
-                            logger.info("Skipped store %s: trial daily limit", store["id"])
-                            continue
-                    row = _match_row(
-                        store,
-                        original,
-                        match["url"],
-                        similarity,
-                        host,
-                        partner_domains,
-                    )
-                    created_notices = _sb_request(
-                        "POST",
-                        "/rest/v1/notice_reviews",
-                        params={"on_conflict": "target_url,original_url"},
-                        json=row,
-                        prefer="resolution=ignore-duplicates,return=representation",
-                    )
-                except Exception:
-                    summary["errors"] += 1
-                    continue
-                if not created_notices:
-                    continue
-                summary["matches_saved"] += 1
-                new_copy_count += 1
-                if row["status"] == "needs_contact":
-                    summary["needs_contact"] += 1
-                try:
-                    alerts = _sb_request(
-                        "POST",
-                        "/rest/v1/copy_alerts",
-                        json={
-                            "user_id": store["user_id"],
-                            "store_id": store["id"],
-                            "notice_id": created_notices[0].get("id"),
-                            "target_url": match["url"],
-                        },
-                        prefer="return=representation",
-                    ) or []
-                    if alerts and alerts[0].get("id"):
-                        alert_ids.append(str(alerts[0]["id"]))
-                except Exception:
-                    summary["errors"] += 1
-                    logger.warning("Could not save a copy alert for store %s", store["id"])
+            access = _owner_access(store.get("user_id"), store.get("trial_ends_at"))
+            if access == "blocked":
+                summary["stores_skipped"] += 1
+                trial_ends_at = store.get("trial_ends_at")
+                trial_ended = not trial_ends_at
+                if trial_ends_at:
+                    try:
+                        trial_end = datetime.fromisoformat(
+                            trial_ends_at[:-1] + "+00:00"
+                            if trial_ends_at.endswith("Z")
+                            else trial_ends_at
+                        )
+                        if trial_end.tzinfo is None:
+                            trial_end = trial_end.replace(tzinfo=timezone.utc)
+                        trial_ended = trial_end <= datetime.now(timezone.utc)
+                    except (AttributeError, TypeError, ValueError):
+                        trial_ended = True
+                reason = "trial ended" if trial_ended else "no active subscription or trial"
+                logger.info("Store %s: skipped: %s", store_id, reason)
+                continue
 
-        if new_copy_count:
+            image_cap = MAX_IMAGES_PER_TRIAL_STORE if access == "trial" else MAX_IMAGES_PER_STORE
+            process_store = True
+            summary["stores"] += 1
+            alert_ids = []
+            new_copy_count = 0
+            processing_setup_failed = False
             try:
-                owner_email = _owner_account_email(str(store.get("user_id") or ""))
-                store_url = str(store.get("store_url") or "")
-                _send_mail(
-                    owner_email,
-                    "Possible copies found for your store",
-                    "<p>A possible copy was detected by automated matching and is awaiting human review.</p>"
-                    f"<p>Store: {html.escape(store_url)}</p>"
-                    f"<p>New possible copies: {new_copy_count}</p>",
-                )
-                if alert_ids:
-                    _sb_request(
-                        "PATCH",
-                        "/rest/v1/copy_alerts",
-                        params={
-                            "id": f"in.({','.join(alert_ids)})",
-                            "store_id": f"eq.{store['id']}",
-                            "emailed_at": "is.null",
-                        },
-                        json={"emailed_at": datetime.now(timezone.utc).isoformat()},
-                        prefer="return=minimal",
-                    )
+                own_host = normalize_domain(store["store_url"])
+                partner_domains = _partner_domains_for_store(str(store_id))
+                originals = _product_image_urls(store["store_url"])[:image_cap]
             except Exception:
                 summary["errors"] += 1
-                logger.warning("Copy alert email delivery failed for store %s", store["id"])
-        try:
-            _sb_request(
-                "PATCH",
-                "/rest/v1/stores",
-                params={"id": f"eq.{store['id']}"},
-                json={"last_scanned_at": datetime.now(timezone.utc).isoformat()},
-                prefer="return=minimal",
-            )
+                processing_setup_failed = True
+                logger.exception("Store %s processing failed", store_id)
+            else:
+                for original in originals:
+                    if out_of_time() or summary["images"] >= MAX_IMAGES_PER_RUN:
+                        break
+                    summary["images"] += 1
+                    try:
+                        original_hash = compute_image_hash(original)
+                        matches = search_web_for_matches(original, SERPAPI_KEY, max_results=10)
+                    except Exception as exc:
+                        summary["errors"] += 1
+                        logger.error(
+                            "Store %s search failed: %s",
+                            store_id,
+                            exc.__class__.__name__,
+                        )
+                        continue
+
+                    for match in matches:
+                        if out_of_time():
+                            break
+                        host = urlsplit(match["url"]).hostname or ""
+                        if not host or host == own_host or host.endswith("." + own_host):
+                            continue
+                        # Compare pictures, not pages: the scanner returns the match's image link as well.
+                        image_url = match.get("image")
+                        if not image_url:
+                            continue
+                        try:
+                            similarity = compare_hashes(original_hash, compute_image_hash(image_url))
+                        except Exception:
+                            continue
+                        if similarity < MATCH_THRESHOLD:
+                            continue
+                        try:
+                            if access == "trial":
+                                created_after = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+                                recent_drafts = _sb_request(
+                                    "GET",
+                                    "/rest/v1/notice_reviews",
+                                    params={
+                                        "store_id": f"eq.{store_id}",
+                                        "created_at": f"gte.{created_after}",
+                                        "select": "id",
+                                    },
+                                ) or []
+                                if len(recent_drafts) >= 1:
+                                    logger.info("Store %s: skipped: trial daily limit", store_id)
+                                    continue
+                            row = _match_row(
+                                store,
+                                original,
+                                match["url"],
+                                similarity,
+                                host,
+                                partner_domains,
+                            )
+                            created_notices = _sb_request(
+                                "POST",
+                                "/rest/v1/notice_reviews",
+                                params={"on_conflict": "target_url,original_url"},
+                                json=row,
+                                prefer="resolution=ignore-duplicates,return=representation",
+                            )
+                        except Exception:
+                            summary["errors"] += 1
+                            continue
+                        if not created_notices:
+                            continue
+                        summary["matches_saved"] += 1
+                        new_copy_count += 1
+                        if row["status"] == "needs_contact":
+                            summary["needs_contact"] += 1
+                        try:
+                            alerts = _sb_request(
+                                "POST",
+                                "/rest/v1/copy_alerts",
+                                json={
+                                    "user_id": store["user_id"],
+                                    "store_id": store_id,
+                                    "notice_id": created_notices[0].get("id"),
+                                    "target_url": match["url"],
+                                },
+                                prefer="return=representation",
+                            ) or []
+                            if alerts and alerts[0].get("id"):
+                                alert_ids.append(str(alerts[0]["id"]))
+                        except Exception:
+                            summary["errors"] += 1
+                            logger.warning("Could not save a copy alert for store %s", store_id)
+
+                if new_copy_count:
+                    try:
+                        owner_email = _owner_account_email(str(store.get("user_id") or ""))
+                        store_url = str(store.get("store_url") or "")
+                        _send_mail(
+                            owner_email,
+                            "Possible copies found for your store",
+                            "<p>A possible copy was detected by automated matching and is awaiting human review.</p>"
+                            f"<p>Store: {html.escape(store_url)}</p>"
+                            f"<p>New possible copies: {new_copy_count}</p>",
+                        )
+                        if alert_ids:
+                            _sb_request(
+                                "PATCH",
+                                "/rest/v1/copy_alerts",
+                                params={
+                                    "id": f"in.({','.join(alert_ids)})",
+                                    "store_id": f"eq.{store_id}",
+                                    "emailed_at": "is.null",
+                                },
+                                json={"emailed_at": datetime.now(timezone.utc).isoformat()},
+                                prefer="return=minimal",
+                            )
+                    except Exception:
+                        summary["errors"] += 1
+                        logger.warning("Copy alert email delivery failed for store %s", store_id)
+            if not processing_setup_failed:
+                processed_without_error = True
         except Exception:
             summary["errors"] += 1
+            logger.exception("Store %s processing failed", store_id)
+        finally:
+            if process_store and processed_without_error:
+                try:
+                    _sb_request(
+                        "PATCH",
+                        "/rest/v1/stores",
+                        params={"id": f"eq.{store_id}"},
+                        json={"last_scanned_at": datetime.now(timezone.utc).isoformat()},
+                        prefer="return=minimal",
+                    )
+                    summary["stores_scanned"] += 1
+                except Exception:
+                    summary["errors"] += 1
+                    logger.exception("Could not update last_scanned_at for store %s", store_id)
 
     try:
         _audit("cron", "scan_run", f"stores={summary['stores']} matches={summary['matches_saved']}")
