@@ -4,8 +4,6 @@ const $ = (id) => document.getElementById(id);
 const ADMIN_ROLES = ['admin', 'legal'];
 const TICKET_STATUSES = ['open', 'in_progress', 'resolved'];
 let adminEmail = '';
-let LEGAL_TEMPLATE_HASH = '';
-let legalTemplateApproved = false;
 
 // ---------- helpers
 
@@ -219,76 +217,15 @@ async function loadSupportMessages() {
 
 // ---------- notice queue
 
-async function loadLegalTemplateApproval() {
-  const status = $('legal-template-status');
-  setStatus(status, 'Loading…');
-  legalTemplateApproved = false;
-  try {
-    const session = await getCurrentSession();
-    const token = session?.access_token;
-    if (!token) throw new Error('Sign in again to load the legal template approval.');
-    const response = await fetch('/api/v1/admin/legal-template', {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: 'no-store',
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not load the legal template approval.');
-    LEGAL_TEMPLATE_HASH = typeof data.template_hash === 'string' ? data.template_hash : '';
-    $('legal-template-hash').value = LEGAL_TEMPLATE_HASH;
-    legalTemplateApproved = data.approved === true && Boolean(data.approval);
-    if (legalTemplateApproved) {
-      const approval = data.approval;
-      setStatus(status, `Approved by ${approval.lawyer_name} on ${approval.approved_on} (letter ${approval.letter_reference})`);
-    } else {
-      setStatus(status, 'Not approved');
-    }
-  } catch (err) {
-    LEGAL_TEMPLATE_HASH = '';
-    $('legal-template-hash').value = '';
-    setStatus(status, err.message || 'Could not load the legal template approval.', true);
-  }
-}
-
-async function recordLegalTemplateApproval(event) {
-  event.preventDefault();
-  const status = $('legal-template-status');
-  try {
-    const session = await getCurrentSession();
-    const token = session?.access_token;
-    if (!token) throw new Error('Sign in again to record legal template approval.');
-    if (!$('legal-template-written-approval').checked) {
-      throw new Error("Confirm that the lawyer's written approval is in your records.");
-    }
-    const response = await fetch('/api/v1/admin/legal-template/approve', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        lawyer_name: $('legal-template-lawyer-name').value.trim(),
-        letter_reference: $('legal-template-letter-reference').value.trim(),
-        approved_on: $('legal-template-approved-on').value,
-        template_hash: $('legal-template-hash').value,
-      }),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not record legal template approval.');
-    await loadLegalTemplateApproval();
-    setStatus($('notice-status'), 'Legal template approval recorded.');
-  } catch (err) {
-    setStatus(status, err.message || 'Could not record legal template approval.', true);
-  }
-}
-
 async function loadNotices() {
   const status = $('notice-status');
   const body = $('notice-rows');
   body.replaceChildren();
   setStatus(status, 'Loading…');
-  await loadLegalTemplateApproval();
-
   // Highest match first, so the strongest cases are reviewed first.
   const { data, error } = await supabase
     .from('notice_reviews')
-    .select('id, target_url, original_url, score, status, decided_by, created_at, sent_at, client_authorized_at, admin_approved_at, body_text, body_hash, authorized_body_hash, template_hash, partner_match, lawyer_review_status, lawyer_review_name, lawyer_reviewed_at, lawyer_approved_template_hash, manual_sent_at, recipient, recipient_source')
+    .select('id, target_url, original_url, score, status, decided_by, created_at, sent_at, client_authorized_at, admin_approved_at, body_text, body_hash, authorized_body_hash, partner_match, manual_sent_at, recipient, recipient_source')
     .order('score', { ascending: false, nullsFirst: false })
     .order('created_at', { ascending: false })
     .limit(100);
@@ -312,35 +249,27 @@ async function loadNotices() {
       bodyMatchesAuthorization = false;
     }
     const ownerAuthorized = Boolean(notice.client_authorized_at);
-    const templateApproved = legalTemplateApproved
-      && notice.template_hash === LEGAL_TEMPLATE_HASH;
     const recipient = typeof notice.recipient === 'string' && notice.recipient.trim()
       ? notice.recipient.trim()
       : null;
 
     if (['ready', 'draft', 'client_authorized'].includes(notice.status)) {
       const approve = el('button', { type: 'button', class: 'btn btn-primary' }, 'Approve');
-      const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
-        && notice.lawyer_approved_template_hash === notice.body_hash;
-      approve.disabled = !ownerAuthorized || !bodyMatchesAuthorization
-        || !(lawyerApprovedExact || templateApproved);
+      approve.disabled = !ownerAuthorized || !bodyMatchesAuthorization;
       const reject = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Reject');
       approve.addEventListener('click', () => decideNotice(notice.id, 'approved'));
       reject.addEventListener('click', () => decideNotice(notice.id, 'rejected'));
       decision.append(approve, ' ', reject);
       if (approve.disabled) {
-        decision.appendChild(el('p', { class: 'muted' }, !ownerAuthorized
-          ? 'Disabled: owner authorization is required.'
-          : !bodyMatchesAuthorization
-            ? 'Disabled: body does not match the authorized text.'
-            : 'Disabled: lawyer approval of the exact text is required.'));
+        const reason = ownerAuthorized
+          ? 'Disabled: body does not match the authorized text.'
+          : 'Disabled: owner authorization is required.';
+        decision.appendChild(el('p', { class: 'muted' }, reason));
       }
     } else if (['approved', 'sending', 'sent'].includes(notice.status)) {
       const manual = el('button', { type: 'button', class: 'btn btn-primary' }, 'Record manual send');
-      const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
-        && notice.lawyer_approved_template_hash === notice.body_hash;
       manual.disabled = !notice.admin_approved_at || !ownerAuthorized || !bodyMatchesAuthorization
-        || !(lawyerApprovedExact || templateApproved) || Boolean(notice.sent_at || notice.manual_sent_at)
+        || Boolean(notice.sent_at || notice.manual_sent_at)
         || notice.status !== 'approved' || !recipient;
       manual.addEventListener('click', () => recordManualSend(notice.id));
       decision.appendChild(manual);
@@ -351,9 +280,7 @@ async function loadNotices() {
             ? 'Disabled: admin approval is required before recording a send.'
             : !ownerAuthorized
               ? 'Disabled: owner authorization is required.'
-              : !(lawyerApprovedExact || templateApproved)
-                ? 'Disabled: lawyer approval of this notice or its exact template is required.'
-                : 'Disabled: body does not match the authorized text.'));
+              : 'Disabled: body does not match the authorized text.'));
       }
     } else {
       decision.textContent = notice.decided_by
@@ -395,7 +322,6 @@ async function loadNotices() {
             : notice.recipient_source === 'provided' ? 'provided' : 'unknown'}`),
           el('p', {}, `Authorized by owner: ${ownerAuthorized ? 'yes' : 'no'}`),
           el('p', {}, `Body matches authorization: ${bodyMatchesAuthorization ? 'yes' : 'no'}`),
-          el('p', {}, `Lawyer review: ${notice.lawyer_review_status || 'not_required'}`),
           el('p', {}, `Partner list match: ${notice.partner_match ? 'yes' : 'no'}`)
         );
         if (!recipient) {
@@ -501,61 +427,23 @@ async function loadNoticeReview(id) {
     $('notice-review-target').textContent = `Target URL: ${notice.target_url || '—'}`;
     $('notice-review-original').textContent = `Original URL: ${notice.original_url || '—'}`;
     $('notice-review-score').textContent = `Score: ${notice.score == null ? 'manual' : `${Number(notice.score).toFixed(1)}%`}`;
-    $('notice-template-hash').value = notice.body_hash || '';
     let bodyMatchesAuthorization = false;
     try {
       bodyMatchesAuthorization = await noticeBodyMatchesAuthorization(notice);
     } catch (e) {
       bodyMatchesAuthorization = false;
     }
-    const lawyerApprovedExact = notice.lawyer_review_status === 'approved'
-      && notice.lawyer_approved_template_hash === notice.body_hash;
-    const templateApproved = legalTemplateApproved
-      && notice.template_hash === LEGAL_TEMPLATE_HASH;
-    approve.disabled = !notice.client_authorized_at || !bodyMatchesAuthorization
-      || !(lawyerApprovedExact || templateApproved);
+    approve.disabled = !notice.client_authorized_at || !bodyMatchesAuthorization;
     approve.onclick = () => decideNotice(notice.id, 'approved');
-    $('notice-lawyer-approve').onclick = () => lawyerReviewNotice(notice.id, 'approved');
-    $('notice-lawyer-changes').onclick = () => lawyerReviewNotice(notice.id, 'changes_requested');
     approve.hidden = false;
-    setStatus(status, approve.disabled
-      ? (!notice.client_authorized_at
-        ? 'Approve disabled: owner authorization is required.'
-        : !bodyMatchesAuthorization
-          ? 'Approve disabled: body does not match the authorized text.'
-          : 'Approve disabled: lawyer approval of this notice or its exact template is required.')
-      : 'Review the evidence before approving.');
+    const approvalStatus = approve.disabled
+      ? notice.client_authorized_at
+        ? 'Approve disabled: body does not match the authorized text.'
+        : 'Approve disabled: owner authorization is required.'
+      : 'Review the evidence before approving.';
+    setStatus(status, approvalStatus);
   } catch (err) {
     setStatus(status, err.message || 'Could not load this notice for review.', true);
-  }
-}
-
-async function lawyerReviewNotice(id, reviewStatus) {
-  const status = $('notice-review-status');
-  const reviewerName = $('notice-reviewer-name').value.trim();
-  const templateHash = $('notice-template-hash').value.trim();
-  if (!reviewerName) {
-    setStatus(status, 'Enter the reviewer name.', true);
-    return;
-  }
-  try {
-    const session = await getCurrentSession();
-    const token = session?.access_token;
-    const response = await fetch(`/api/v1/admin/notices/${encodeURIComponent(id)}/lawyer-review`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        status: reviewStatus,
-        reviewer_name: reviewerName,
-        template_hash: templateHash,
-      }),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not record the lawyer review.');
-    setStatus(status, `Lawyer review: ${data.status}.`);
-    await loadNoticeReview(id);
-  } catch (err) {
-    setStatus(status, err.message || 'Could not record the lawyer review.', true);
   }
 }
 
@@ -750,7 +638,6 @@ function bind() {
     });
   });
   $('ticket-filter').addEventListener('change', loadTickets);
-  $('legal-template-approval-form').addEventListener('submit', recordLegalTemplateApproval);
   $('sign-out').addEventListener('click', async () => {
     await handleSignOut().catch(() => {});
     window.location.href = 'index.html';
@@ -767,7 +654,6 @@ async function init() {
     if (reviewId) {
       showTab('notices');
       $('notice-queue').hidden = true;
-      await loadLegalTemplateApproval();
       await loadNoticeReview(reviewId);
     }
   }
