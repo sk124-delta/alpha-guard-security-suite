@@ -26,6 +26,8 @@
   GET  /api/v1/cron/reports                     read-only cron status
   POST /api/v1/cron/reports                     CRON_SECRET only: emails weekly PDF reports
   GET  /api/v1/admin/notices                    admin only: notice review queue
+  GET  /api/v1/admin/legal-template              admin only: legal template approval status
+  POST /api/v1/admin/legal-template/approve      admin only: records lawyer approval of the template
   GET  /api/v1/admin/support-messages           admin only: newest support messages
   GET  /api/v1/admin/notices/{id}/review        admin only: review page data; GET never changes a notice
   GET  /api/v1/admin/notices/{id}/evidence.pdf  admin only: one-page notice evidence PDF
@@ -49,7 +51,7 @@ import re
 import secrets
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -77,6 +79,7 @@ from billing import BillingError, process_ping, secret_matches  # noqa: E402
 from dmca_dispatcher import (  # noqa: E402
     DmcaDeliveryUnknownError,
     DmcaProviderRejectedError,
+    LEGAL_TEMPLATE_HASH,
     create_dmca_notice_draft,
     lookup_whois_contact,
     send_dmca_notice,
@@ -206,6 +209,21 @@ class LawyerReviewRequest(BaseModel):
     status: Literal["approved", "changes_requested"]
     reviewer_name: str = Field(min_length=1, max_length=120)
     template_hash: str = Field(min_length=64, max_length=64)
+
+
+class LegalTemplateApprovalRequest(BaseModel):
+    lawyer_name: str = Field(min_length=1, max_length=120)
+    letter_reference: str = Field(min_length=1, max_length=200)
+    approved_on: date
+    template_hash: str
+
+    @field_validator("lawyer_name", "letter_reference")
+    @classmethod
+    def validate_nonblank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("This field must not be blank.")
+        return value
 
 
 class ManualSendRequest(BaseModel):
@@ -725,6 +743,20 @@ def _audit(actor: str, action: str, target_id: str) -> None:
         json={"actor": actor or "unknown", "action": action, "target_id": str(target_id)},
         prefer="return=minimal",
     )
+
+
+def _latest_legal_template_approval(template_hash: str) -> dict | None:
+    rows = _sb_request(
+        "GET",
+        "/rest/v1/legal_template_approvals",
+        params={
+            "template_hash": f"eq.{template_hash}",
+            "select": "id,template_hash,lawyer_name,letter_reference,approved_on,recorded_by,recorded_at",
+            "order": "recorded_at.desc",
+            "limit": "1",
+        },
+    ) or []
+    return rows[0] if rows else None
 
 
 def _require_signed_in_user(request: Request) -> dict:
@@ -1638,6 +1670,41 @@ def admin_notices(request: Request):
     return rows or []
 
 
+@app.get("/api/v1/admin/legal-template")
+def admin_legal_template(request: Request):
+    _require_admin(request)
+    approval = _latest_legal_template_approval(LEGAL_TEMPLATE_HASH)
+    return {
+        "template_hash": LEGAL_TEMPLATE_HASH,
+        "approved": approval is not None,
+        "approval": approval,
+    }
+
+
+@app.post("/api/v1/admin/legal-template/approve")
+def approve_legal_template(body: LegalTemplateApprovalRequest, request: Request):
+    admin = _require_admin(request)
+    if body.template_hash != LEGAL_TEMPLATE_HASH:
+        raise HTTPException(status_code=409, detail="The template has changed; reload before recording approval.")
+    rows = _sb_request(
+        "POST",
+        "/rest/v1/legal_template_approvals",
+        json={
+            "template_hash": body.template_hash,
+            "lawyer_name": body.lawyer_name,
+            "letter_reference": body.letter_reference,
+            "approved_on": body.approved_on.isoformat(),
+            "recorded_by": admin["email"],
+        },
+        prefer="return=representation",
+    ) or []
+    if not rows:
+        raise HTTPException(status_code=502, detail="The legal template approval could not be recorded.")
+    approval = rows[0]
+    _audit(admin["email"], "legal_template:approved", str(approval["id"]))
+    return approval
+
+
 @app.get("/api/v1/admin/support-messages")
 def admin_support_messages(request: Request):
     _require_admin(request)
@@ -1681,6 +1748,7 @@ def build_notice_body(notice: dict, rights_holder: str) -> str:
     _ = rights_holder
     return "\n\n".join([
         "Notice of copyright infringement.",
+        "This is a notice under the Digital Millennium Copyright Act, 17 U.S.C. &sect; 512(c)(3).",
         f"I am the owner of the copyright in the photographs of the work at: {notice['original_url']}",
         f"The following page reproduces these photographs without my authorisation: {notice['target_url']}",
         f"The images are visually matching, with a similarity score of {notice['score']}% (perceptual hash, 64-bit comparison), captured at {notice['capture_time_text']} UTC.",
@@ -1773,6 +1841,7 @@ def generate_my_notice_draft(notice_id: str, request: Request):
         "body_text": body_text,
         "body_html": _notice_body_html(body_text),
         "body_hash": body_hash,
+        "template_hash": LEGAL_TEMPLATE_HASH,
         "body_edited_at": datetime.now(timezone.utc).isoformat(),
         "authorized_body_hash": None,
         "lawyer_review_status": "pending",
@@ -1852,6 +1921,7 @@ def edit_my_notice_body(notice_id: str, body: NoticeBodyRequest, request: Reques
             "body_text": body_text,
             "body_html": _notice_body_html(body_text),
             "body_hash": body_hash,
+            "template_hash": None,
             "body_edited_at": datetime.now(timezone.utc).isoformat(),
             "authorized_body_hash": None,
             "admin_approved_at": None,
@@ -1921,6 +1991,7 @@ def generate_notice_draft(notice_id: str, request: Request):
         "body_text": body_text,
         "body_html": _notice_body_html(body_text),
         "body_hash": body_hash,
+        "template_hash": LEGAL_TEMPLATE_HASH,
         "body_edited_at": datetime.now(timezone.utc).isoformat(),
         "authorized_body_hash": None,
         "lawyer_review_status": "pending",
@@ -1982,6 +2053,7 @@ def edit_notice_body(notice_id: str, body: dict, request: Request):
             "body_text": body_text,
             "body_html": _notice_body_html(body_text),
             "body_hash": body_hash,
+            "template_hash": None,
             "body_edited_at": datetime.now(timezone.utc).isoformat(),
             "client_authorized_at": None,
             "client_authorized_by": None,
@@ -2034,6 +2106,7 @@ def _match_row(
         "original_url": original,
         "score": round(similarity, 2),
         "store_id": store["id"],
+        "template_hash": LEGAL_TEMPLATE_HASH,
         "decided_by": None,
         "partner_match": partner_match,
     }
@@ -2805,7 +2878,7 @@ def notice_review_page(notice_id: str, request: Request):
             "id": f"eq.{notice_id}",
             "status": "eq.ready",
             "select": (
-                "id,target_url,original_url,score,status,created_at,decided_at,"
+                "id,target_url,original_url,score,status,created_at,decided_at,template_hash,"
                 "client_authorized_at,body_text,body_hash,authorized_body_hash,"
                 "lawyer_review_status,lawyer_review_name,lawyer_reviewed_at,"
                 "lawyer_approved_template_hash,manual_sent_at,sent_at"
@@ -2921,6 +2994,7 @@ def set_contact(notice_id: str, body: ContactRequest, request: Request):
             "sender": draft["sender"],
             "subject": draft["subject"],
             "body_html": None,
+            "template_hash": LEGAL_TEMPLATE_HASH,
         },
         prefer="return=minimal",
     )
@@ -3005,7 +3079,7 @@ def record_manual_send(notice_id: str, body: ManualSendRequest, request: Request
             "select": (
                 "id,body_text,body_hash,client_authorized_at,authorized_body_hash,"
                 "admin_approved_at,sent_at,manual_sent_at,lawyer_review_status,"
-                "lawyer_approved_template_hash"
+                "lawyer_approved_template_hash,template_hash"
             ),
             "limit": "1",
         },
@@ -3016,13 +3090,20 @@ def record_manual_send(notice_id: str, body: ManualSendRequest, request: Request
     if notice.get("sent_at") is not None or notice.get("manual_sent_at") is not None:
         raise HTTPException(status_code=409, detail="This notice has already been sent.")
     body_hash = _sha256_text(str(notice.get("body_text") or ""))
+    lawyer_approved_exact = (
+        notice.get("lawyer_review_status") == "approved"
+        and notice.get("lawyer_approved_template_hash") == body_hash
+    )
+    template_approved = (
+        notice.get("template_hash") == LEGAL_TEMPLATE_HASH
+        and _latest_legal_template_approval(LEGAL_TEMPLATE_HASH) is not None
+    )
     if (
         not notice.get("admin_approved_at")
         or not notice.get("client_authorized_at")
         or notice.get("authorized_body_hash") != body_hash
         or notice.get("body_hash") != body_hash
-        or notice.get("lawyer_review_status") != "approved"
-        or notice.get("lawyer_approved_template_hash") != body_hash
+        or not (lawyer_approved_exact or template_approved)
     ):
         raise HTTPException(status_code=409, detail="The notice requires both approvals and lawyer approval of this exact text.")
 
@@ -3033,8 +3114,16 @@ def record_manual_send(notice_id: str, body: ManualSendRequest, request: Request
         params={
             "id": f"eq.{notice_id}",
             "sent_at": "is.null",
-            "lawyer_review_status": "eq.approved",
-            "lawyer_approved_template_hash": f"eq.{body_hash}",
+            "manual_sent_at": "is.null",
+            "admin_approved_at": "not.is.null",
+            "client_authorized_at": "not.is.null",
+            "body_hash": f"eq.{body_hash}",
+            "authorized_body_hash": f"eq.{body_hash}",
+            "or": (
+                f"(and(lawyer_review_status.eq.approved,"
+                f"lawyer_approved_template_hash.eq.{body_hash}),"
+                f"template_hash.eq.{LEGAL_TEMPLATE_HASH})"
+            ),
         },
         json={
             "manual_sent_at": now,
@@ -3066,7 +3155,10 @@ def decide_notice(notice_id: str, body: dict, request: Request):
         "/rest/v1/notice_reviews",
         params={
             "id": f"eq.{notice_id}",
-            "select": "id,sent_at,client_authorized_at,authorized_body_hash,body_hash,body_text,lawyer_review_status,lawyer_approved_template_hash",
+            "select": (
+                "id,sent_at,client_authorized_at,authorized_body_hash,body_hash,body_text,"
+                "lawyer_review_status,lawyer_approved_template_hash,template_hash"
+            ),
             "limit": "1",
         },
     ) or []
@@ -3080,12 +3172,17 @@ def decide_notice(notice_id: str, body: dict, request: Request):
     actor = admin["email"]
     if decision == "approved":
         body_hash = hashlib.sha256(notice["body_text"].encode("utf-8")).hexdigest() if isinstance(notice.get("body_text"), str) else ""
-        if notice.get("lawyer_review_status") == "not_required":
+        lawyer_approved_exact = (
+            notice.get("lawyer_review_status") == "approved"
+            and notice.get("lawyer_approved_template_hash") == body_hash
+        )
+        template_approved = (
+            notice.get("template_hash") == LEGAL_TEMPLATE_HASH
+            and _latest_legal_template_approval(LEGAL_TEMPLATE_HASH) is not None
+        )
+        if not template_approved and notice.get("lawyer_review_status") == "not_required":
             raise HTTPException(status_code=409, detail="The lawyer must approve this exact text first.")
-        if (
-            notice.get("lawyer_review_status") != "approved"
-            or notice.get("lawyer_approved_template_hash") != body_hash
-        ):
+        if not (lawyer_approved_exact or template_approved):
             raise HTTPException(status_code=409, detail="The lawyer must approve this exact text first.")
         if (
             not notice.get("client_authorized_at")
@@ -3196,6 +3293,7 @@ def execute_takedown(body: TakedownRequest, request: Request):
             "sender": draft["sender"],
             "subject": draft["subject"],
             "body_html": None,
+            "template_hash": LEGAL_TEMPLATE_HASH,
         },
         prefer="return=minimal",
     )
@@ -3224,7 +3322,7 @@ def send_notice(notice_id: str, request: Request):
             "id": f"eq.{notice_id}",
             "select": (
                 "admin_approved_at,client_authorized_at,authorized_body_hash,body_hash,"
-                "body_text,sent_at,lawyer_review_status,lawyer_approved_template_hash"
+                "body_text,sent_at,lawyer_review_status,lawyer_approved_template_hash,template_hash"
             ),
             "limit": "1",
         },
@@ -3232,6 +3330,14 @@ def send_notice(notice_id: str, request: Request):
     if not notices:
         raise HTTPException(status_code=409, detail="This notice is not authorized for sending.")
     notice = notices[0]
+    lawyer_approved_exact = (
+        notice.get("lawyer_review_status") == "approved"
+        and notice.get("lawyer_approved_template_hash") == notice.get("body_hash")
+    )
+    template_approved = (
+        notice.get("template_hash") == LEGAL_TEMPLATE_HASH
+        and _latest_legal_template_approval(LEGAL_TEMPLATE_HASH) is not None
+    )
     if (
         not notice.get("admin_approved_at")
         or not notice.get("client_authorized_at")
@@ -3241,8 +3347,7 @@ def send_notice(notice_id: str, request: Request):
         or notice.get("body_hash") != hashlib.sha256(notice["body_text"].encode("utf-8")).hexdigest()
         or "alphaguard" in notice["body_text"].casefold()
         or notice.get("sent_at") is not None
-        or notice.get("lawyer_review_status") != "approved"
-        or notice.get("lawyer_approved_template_hash") != notice.get("body_hash")
+        or not (lawyer_approved_exact or template_approved)
     ):
         raise HTTPException(
             status_code=409,

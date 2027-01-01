@@ -1,5 +1,6 @@
 from dataclasses import asdict, dataclass
 from html import escape
+import hashlib
 import ipaddress
 import os
 import re
@@ -11,6 +12,39 @@ import whois
 
 
 RESEND_API_URL = "https://api.resend.com/emails"
+
+LEGAL_TEMPLATE_SOURCE = (
+    '<div style="font-family: Arial, sans-serif; color: #111; max-width: 600px;">'
+    '<h2 style="color: #b91c1c; border-bottom: 2px solid #b91c1c; padding-bottom: 10px;">'
+    "DMCA TAKEDOWN NOTICE</h2>"
+    "<p><strong>To the Site Administrator / Host Abuse Department:</strong></p>"
+    "<p>This is a notice under the Digital Millennium Copyright Act, 17 U.S.C. &sect; 512(c)(3).</p>"
+    "<p>I am the owner of the copyrighted images described below, or I am "
+    "authorized to act for "
+    "<strong>__OWNER_NAME__</strong>. Material on <strong>__INFRINGING_HOST__</strong> "
+    "appears to use those images without authorization.</p>"
+    '<div style="background-color: #f8fafc; padding: 15px; '
+    'border-left: 4px solid #b91c1c; margin: 20px 0;">'
+    "<p><strong>Infringing material (location):</strong><br>"
+    "__INFRINGING_URL__</p>"
+    "<p><strong>Original copyrighted work:</strong><br>"
+    "__ORIGINAL_URL__</p></div>"
+    "<p>The match was identified by automated image comparison.</p>"
+    "<h3>Requested action</h3>"
+    "<p>Please remove or disable access to the infringing material. We ask "
+    "that you confirm by replying to __SENDER_ADDRESS__ within "
+    "<strong>7 calendar days</strong> of this notice.</p>"
+    "<p>I have a good faith belief that use of the material in the manner "
+    "complained of is not authorized by the copyright owner, its agent, or "
+    "the law. The information in this notice is accurate, and under penalty "
+    "of perjury, I am authorized to act on behalf of the owner of the "
+    "exclusive rights allegedly infringed.</p>"
+    "<p>Signed: [rights holder full name]<br>"
+    "Title: [title]<br>"
+    "Contact: [email]</p>"
+    "</div>"
+)
+LEGAL_TEMPLATE_HASH = hashlib.sha256(LEGAL_TEMPLATE_SOURCE.encode("utf-8")).hexdigest()
 
 
 class DmcaDeliveryError(RuntimeError):
@@ -206,6 +240,18 @@ def create_dmca_notice_draft(
         else ""
     )
 
+    notice_html = LEGAL_TEMPLATE_SOURCE
+    for placeholder, value in (
+        ("__OWNER_NAME__", safe_owner),
+        ("__INFRINGING_HOST__", safe_infringing_host),
+        ("__INFRINGING_URL__", safe_infringing_url),
+        ("__ORIGINAL_URL__", safe_asset_url),
+        ("__SENDER_ADDRESS__", safe_sender),
+    ):
+        notice_html = notice_html.replace(placeholder, value)
+    notice_html, _ = notice_html.rsplit("</div>", 1)
+    notice_html += recipient_note + "</div>"
+
     draft = DmcaNoticeDraft(
         recipient=recipient,
         sender=sender,
@@ -213,41 +259,11 @@ def create_dmca_notice_draft(
             "Notice of Copyright Infringement & Takedown Request - "
             f"{infringing_host}"
         ),
-        html=(
-            '<div style="font-family: Arial, sans-serif; color: #111; max-width: 600px;">'
-            '<h2 style="color: #b91c1c; border-bottom: 2px solid #b91c1c; padding-bottom: 10px;">'
-            "DMCA TAKEDOWN NOTICE</h2>"
-            "<p><strong>To the Site Administrator / Host Abuse Department:</strong></p>"
-            "<p>This is a notice under the Digital Millennium Copyright Act, 17 U.S.C. &sect; 512(c)(3).</p>"
-            "<p>I am the owner of the copyrighted images described below, or I am "
-            "authorized to act for "
-            f"<strong>{safe_owner}</strong>. Material on <strong>{safe_infringing_host}</strong> "
-            "appears to use those images without authorization.</p>"
-            '<div style="background-color: #f8fafc; padding: 15px; '
-            'border-left: 4px solid #b91c1c; margin: 20px 0;">'
-            "<p><strong>Infringing material (location):</strong><br>"
-            f"{safe_infringing_url}</p>"
-            "<p><strong>Original copyrighted work:</strong><br>"
-            f"{safe_asset_url}</p></div>"
-            "<p>The match was identified by automated image comparison.</p>"
-            "<h3>Requested action</h3>"
-            "<p>Please remove or disable access to the infringing material. We ask "
-            f"that you confirm by replying to {safe_sender} within "
-            "<strong>7 calendar days</strong> of this notice.</p>"
-            "<p>I have a good faith belief that use of the material in the manner "
-            "complained of is not authorized by the copyright owner, its agent, or "
-            "the law. The information in this notice is accurate, and under penalty "
-            "of perjury, I am authorized to act on behalf of the owner of the "
-            "exclusive rights allegedly infringed.</p>"
-            "<p>Signed: [rights holder full name]<br>"
-            "Title: [title]<br>"
-            "Contact: [email]</p>"
-            f"{recipient_note}"
-            "</div>"
-        ),
+        html=notice_html,
     )
     result = asdict(draft)
     result["recipient_source"] = recipient_source
+    result["template_hash"] = LEGAL_TEMPLATE_HASH
     return result
 
 
