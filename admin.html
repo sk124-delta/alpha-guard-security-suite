@@ -101,6 +101,25 @@
         <p class="warn">Similarity is not a legal determination. Review all evidence before deciding.</p>
         <p class="muted">Approving records your decision. Sending is a separate step: you approve first, then send, and each step is recorded in the audit log.</p>
         <div id="notice-queue">
+          <section class="card" aria-labelledby="legal-template-heading">
+            <h3 id="legal-template-heading">Legal template</h3>
+            <label for="legal-template-hash">Template hash</label>
+            <input id="legal-template-hash" type="text" readonly />
+            <p id="legal-template-status" class="status" role="status" aria-live="polite"></p>
+            <form id="legal-template-approval-form">
+              <label for="legal-template-lawyer-name">Lawyer name</label>
+              <input id="legal-template-lawyer-name" type="text" minlength="1" maxlength="120" required />
+              <label for="legal-template-letter-reference">Letter reference</label>
+              <input id="legal-template-letter-reference" type="text" minlength="1" maxlength="200" required />
+              <label for="legal-template-approved-on">Approval date</label>
+              <input id="legal-template-approved-on" type="date" required />
+              <label>
+                <input id="legal-template-written-approval" type="checkbox" required />
+                I have the lawyer's written approval of this exact template in my records.
+              </label>
+              <button type="submit" class="btn btn-primary">Record approval</button>
+            </form>
+          </section>
           <p id="notice-status" class="status" role="status" aria-live="polite"></p>
           <div class="table-wrap">
             <table>
