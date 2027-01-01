@@ -1117,23 +1117,28 @@ async function loadNotices() {
       setStatus(status, 'No notices yet.');
       return;
     }
-    notices.forEach((n) => {
+    notices.forEach((notice) => {
       const row = el('tr');
       const bodyMatchesAuthorization = Boolean(
-        n.body_hash && n.authorized_body_hash === n.body_hash
+        notice.body_hash && notice.authorized_body_hash === notice.body_hash
       );
       const verification = el('td');
       verification.append(
-        el('p', {}, `Authorized by owner: ${n.client_authorized_at ? 'yes' : 'no'}`),
+        el('p', {}, `Authorized by owner: ${notice.client_authorized_at ? 'yes' : 'no'}`),
         el('p', {}, `Body matches authorization: ${bodyMatchesAuthorization ? 'yes' : 'no'}`),
-        el('p', {}, `Partner list match: ${n.partner_match ? 'yes' : 'no'}`)
+        el('p', {}, `Partner list match: ${notice.partner_match ? 'yes' : 'no'}`)
       );
+      const useCell = el('td');
+      const useButton = el('button', { type: 'button', class: 'btn btn-ghost' }, 'Use this notice');
+      useButton.addEventListener('click', () => fillDraftFromNotice(notice));
+      useCell.appendChild(useButton);
       row.append(
-        el('td', {}, `#${n.id ?? ''} · ${n.target_url ?? ''}`),
-        el('td', {}, n.original_url ?? ''),
-        el('td', {}, n.score != null ? `${n.score}%` : ''),
-        el('td', {}, n.status ?? ''),
-        verification
+        el('td', {}, `#${notice.id ?? ''} · ${notice.target_url ?? ''}`),
+        el('td', {}, notice.original_url ?? ''),
+        el('td', {}, notice.score != null ? `${notice.score}%` : ''),
+        el('td', {}, notice.status ?? ''),
+        verification,
+        useCell
       );
       body.appendChild(row);
     });
@@ -1141,6 +1146,21 @@ async function loadNotices() {
   } catch (err) {
     setStatus(status, err.message || 'Could not load notices.', true);
   }
+}
+
+function fillDraftFromNotice(notice) {
+  $('d-store-id').value = notice.store_id ?? '';
+  $('d-target').value = notice.target_url ?? '';
+  $('d-orig-img').value = notice.original_url ?? '';
+  $('d-infr-img').value = notice.target_url ?? '';
+  $('d-abuse').value = notice.recipient ?? '';
+  setStatus(
+    $('draft-status'),
+    notice.recipient
+      ? 'Recipient filled from the notice. Check it before preparing.'
+      : 'No recipient on this notice. Enter the abuse contact.'
+  );
+  $('draft-form').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function prepareDraft(event) {
